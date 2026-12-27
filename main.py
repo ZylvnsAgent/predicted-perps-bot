@@ -35,6 +35,8 @@ def main():
     try:
         import bot
         print("universe:", ", ".join(sorted(bot.UNIVERSE)))
+        print("max gross exposure: %.1f%% of equity (7 x %.1f%% cap)"
+              % (7 * bot.MAX_WEIGHT * 100, bot.MAX_WEIGHT * 100))
         for mom in (-0.03, -0.01, 0.0, 0.01, 0.03):
             print("momentum %+.1f%% -> target weight %+.3f%% of equity"
                   % (mom * 100, bot.target_weight(mom, 0.005) * 100))
