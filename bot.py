@@ -40,6 +40,18 @@ rewarded):
     trend intact.
   * Per-symbol profit-management state (entry, side, TP stage, BE flag,
     zone) persists in state.json; a sign flip or external close resets it.
+- BTC POI overlay (owner order 2026-12-28, Cryptocium chart): upper POI
+  zone 48,175-48,669. When BTC enters the zone, take profit on shorts in
+  layers (close 50% of the initial short at the top of the zone, the rest
+  by mid-zone), then layer longs in tranches across the zone (2.5% of
+  equity mid-zone, 5% lower, 7.5% cap near the bottom). One net BTC order
+  per run, stages are monotonic while in the zone (a bounce inside the
+  zone never un-layers), and a break below 48,175 with a 0.3% buffer
+  (~48,030) invalidates: longs are closed and no new longs until price
+  reclaims the top of the zone. While price is in/below the zone the POI
+  plan governs BTC instead of generic profit management; above the zone,
+  layered longs are held (momentum may not flip them) and generic
+  TP/BE applies. Other symbols are unchanged.
 - Drawdown guard: equity below $98,000 halves all targets; below $96,000, or
   4% below the recorded peak, targets go to zero (flatten). Near the end
   of the scoring window (after 2027-01-02T22:30Z) the book is flattened to
@@ -89,6 +101,14 @@ TP1_PCT = 0.015             # +1.5% unrealized -> close 50%, arm BE stop
 TP2_PCT = 0.030             # +3.0% unrealized -> close half the remainder
 BE_PCT = 0.001              # armed BE: PnL back to <= +0.1% -> close rest
 ZONE_PCT = 0.005            # entry zone = entry price +/- 0.5%
+
+# BTC POI overlay (Cryptocium upper POI 48,175-48,669).
+POI_HI = 48669.0
+POI_LO = 48175.0
+POI_INVALID = POI_LO * 0.997        # break below zone + 0.3% buffer
+# Depth thresholds -> stage: 1 top, 2 mid, 3 lower, 4 near bottom.
+POI_STAGES = [(48669.0, 1), (48422.0, 2), (48300.0, 3), (48200.0, 4)]
+POI_LONG_WEIGHT = {2: 0.025, 3: 0.05, 4: MAX_WEIGHT}  # layered long tiers
 
 
 def log(msg):
@@ -254,6 +274,58 @@ def in_zone(price, zone_price):
         abs(price / zone_price - 1.0) <= ZONE_PCT
 
 
+def poi_decision(price, qty, poi, equity, scale):
+    """Pure BTC POI overlay decision.
+
+    Returns (target_notional or None, new_poi or None, label).
+    None target = overlay does not govern BTC this run (normal momentum).
+    Stages are monotonic inside the zone; one net order per run is
+    enforced by the caller only ever sending the delta to this target.
+    """
+    poi = dict(poi or {})
+    stage = int(poi.get("stage", 0) or 0)
+    if price <= 0 or equity <= 0 or scale <= 0:
+        return None, (poi or None), "poi inactive (guard/flatten)"
+    if poi.get("invalidated"):
+        if price > POI_HI:
+            return None, None, "poi reset after reclaim"
+        return 0.0, poi, "poi invalidated: stay flat"
+    if price < POI_INVALID:
+        # Zone failed: close whatever is on (longs stopped, shorts take
+        # profit), no longs until a reclaim of the zone top.
+        return 0.0, {"stage": stage, "invalidated": True,
+                     "initial_short_qty": poi.get("initial_short_qty", 0.0)}, \
+            "poi invalidation break"
+    if price > POI_HI:
+        if stage >= 2 and qty > 0:
+            target = equity * POI_LONG_WEIGHT[stage] * scale
+            current = qty * price
+            cap = equity * MAX_WEIGHT * scale
+            return max(target, min(current, cap)), poi, \
+                "poi hold layered long above zone"
+        # Never entered, or short remainder bounced out: reset so the
+        # next approach snapshots a fresh initial short.
+        return None, None, "poi above zone"
+    depth = max(s for level, s in POI_STAGES if price <= level)
+    if stage == 0:
+        poi["initial_short_qty"] = abs(qty) if qty < 0 else 0.0
+    stage = max(stage, depth)
+    poi["stage"] = stage
+    poi["invalidated"] = False
+    current = qty * price
+    cap = equity * MAX_WEIGHT * scale
+    if stage == 1:
+        initial = float(poi.get("initial_short_qty", 0.0) or 0.0)
+        if initial > 0:
+            return -0.5 * initial * price, poi, "poi TP short 50% top zone"
+        return (min(current, cap) if qty > 0 else 0.0), poi, \
+            "poi top zone: wait deeper for longs"
+    target = equity * POI_LONG_WEIGHT[stage] * scale
+    if qty > 0:  # never trim a layered long on an in-zone bounce
+        target = max(target, min(current, cap))
+    return target, poi, "poi layer long stage %d" % stage
+
+
 def main():
     state = load_state()
     commit8 = os.environ.get("MF_COMMIT8") or state.get("commit8", "")
@@ -309,10 +381,21 @@ def main():
         time.sleep(1)
         return o
 
+    # BTC signal up front: the POI overlay governs BTC in/below its zone.
+    signals = {}
+    btc_sig = signal("BTC")
+    if btc_sig is not None:
+        signals["BTC"] = btc_sig
+    btc_poi_governs = btc_sig is not None and btc_sig[0] <= POI_HI
+
     # --- Profit management first: partial TP / BE stop (bot-side) ---
     pm_acted = set()
     if scale > 0:
         for base, (symbol, increment, min_qty) in UNIVERSE.items():
+            if base == "BTC" and btc_poi_governs:
+                log("BTC pm skipped: POI overlay governs at px %.1f"
+                    % btc_sig[0])
+                continue
             d = detail.get(symbol)
             if not d or d["qty"] == 0:
                 _a, kept = pm_decision({"qty": 0.0}, pm_all.get(symbol))
@@ -347,11 +430,28 @@ def main():
     for base, (symbol, increment, min_qty) in UNIVERSE.items():
         if symbol in pm_acted:
             continue  # never re-add in the same run as a TP/BE close
-        sig = signal(base)
+        sig = signals.get(base) or signal(base)
         if sig is None:
             continue
         price, mom, vol = sig
         target_notional = equity * target_weight(mom, vol) * scale
+        poi_label = None
+        poi_governs = False
+        if base == "BTC":
+            poi_target, new_poi, poi_label = poi_decision(
+                price, held.get(symbol, 0.0),
+                state.get("btc_poi"), equity, scale)
+            if new_poi:
+                state["btc_poi"] = new_poi
+            else:
+                state.pop("btc_poi", None)
+            log("BTC poi px %.1f stage %s invalidated %s -> %s target %s"
+                % (price, (new_poi or {}).get("stage"),
+                   (new_poi or {}).get("invalidated"), poi_label,
+                   ("$%.0f" % poi_target) if poi_target is not None else "momentum"))
+            if poi_target is not None:
+                target_notional = poi_target
+                poi_governs = True
         if abs(target_notional) < 750:
             target_notional = 0.0
         current_qty = held.get(symbol, 0.0)
@@ -359,7 +459,8 @@ def main():
         pm = pm_all.get(symbol) or {}
         zone_ok = in_zone(price, pm.get("zone_price")) and \
             pm.get("zone_side", 0) * mom > 0
-        if pm.get("be_armed") and current_qty != 0 and not zone_ok:
+        if pm.get("be_armed") and current_qty != 0 and not zone_ok \
+                and not poi_governs:
             # BE-armed: rebalance may reduce/flip, never top up.
             if (current_notional > 0 and target_notional > current_notional) or \
                (current_notional < 0 and target_notional < current_notional):
@@ -367,7 +468,8 @@ def main():
         delta = target_notional - current_notional
         flip = (target_notional > 1000 and current_notional < -1000) or \
                (target_notional < -1000 and current_notional > 1000)
-        threshold = max(750.0, 0.25 * abs(target_notional))
+        threshold = 250.0 if poi_governs else \
+            max(750.0, 0.25 * abs(target_notional))
         log("%s px %.4f mom %+.3f%% vol %.3f%% target $%.0f held $%.0f delta $%.0f%s"
             % (base, price, mom * 100, vol * 100, target_notional,
                current_notional, delta, " zone-reentry" if zone_ok else ""))
@@ -383,7 +485,9 @@ def main():
             qty_str, qty = fmt_qty(abs(delta) / price, increment)
             if qty < min_qty:
                 continue
-        send(symbol, side, qty_str, "zone re-entry" if zone_ok else "rebalance")
+        send(symbol, side, qty_str,
+             poi_label if poi_governs else
+             ("zone re-entry" if zone_ok else "rebalance"))
 
     acct2 = api("GET", "/v1/account")
     held2, _ = positions_by_symbol()

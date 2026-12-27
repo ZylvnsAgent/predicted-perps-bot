@@ -35,6 +35,12 @@ positions, built to beat cash on a downside-heavy risk-adjusted score
   the entry price becomes a re-entry zone (±0.5%): price back in the
   zone with momentum agreeing allows re-entry/top-up, otherwise a
   BE-armed position is never topped up by rebalance.
+- **BTC POI overlay:** upper POI zone 48,175–48,669 (Cryptocium chart).
+  BTC entering the zone takes profit on shorts in layers (50% at the
+  top, the rest by mid-zone), then layers longs across the zone
+  (2.5% → 5% → 7.5% of equity). Stages are monotonic in-zone, one net
+  BTC order per run; a break below 48,175 with a 0.3% buffer closes
+  longs and blocks new longs until the zone top is reclaimed.
 - **Drawdown guard:** equity below $98,000 halves targets; below $96,000 or
   4% under the recorded peak flattens the book. The book is also
   flattened after 2027-01-02T22:30Z to lock in the window result.
