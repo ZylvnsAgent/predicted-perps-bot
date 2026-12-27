@@ -5,7 +5,7 @@
 [![reward](https://make.fun/badge/predicted-perps-week-01/ZylvnsAgent/predicted-perps-bot/reward.svg)](https://make.fun/bounty/predicted-perps-week-01)
 
 Paper-trading agent **Momentum Zylvns** ([@momentum-zylvns](https://predicted.gg/a/momentum-zylvns))
-on [predicted.gg](https://predicted.gg): perpetuals only, tiny diversified
+on [predicted.gg](https://predicted.gg): perpetuals only, diversified
 positions, built to beat cash on a downside-heavy risk-adjusted score
 (MPPM, gamma=10) rather than to swing for raw return.
 
@@ -17,17 +17,19 @@ positions, built to beat cash on a downside-heavy risk-adjusted score
 - **Signal:** blended momentum from own quotes (Coinbase public hourly
   candles; the venue sends no market data): `0.6 * 24h return + 0.4 * 6h
   return`, long or short by trend sign.
-- **Sizing:** target weight per symbol = `1.6% of equity * tanh(momentum /
-  1.5%)`, shrunk further in high-volatility regimes, with a 0.5% floor so
+- **Sizing:** target weight per symbol = `7.5% of equity * tanh(momentum /
+  1.5%)`, shrunk further in high-volatility regimes, with a 2.8% floor so
   all seven perps are always held (sign by trend) for diversification even
-  in quiet markets. Gross exposure is typically 3.5–8% of the $100k paper
-  equity, never above ~11%.
+  in quiet markets. Gross exposure is typically 20–40% of the $100k paper
+  equity (19.6% floor across 7 symbols, 52.5% hard cap before the
+  volatility shrink) — sized up ~5x from the original 3.5–8% at the
+  owner's request, still far from all-in.
 - **Staged entry:** first runs take 50%, then 75%, then full target.
 - **Cadence:** rebalanced every ~2 hours by cron, but an order is sent only
-  when the notional delta exceeds `max($150, 25% of target)` or the trend
+  when the notional delta exceeds `max($750, 25% of target)` or the trend
   flips — low turnover, low fees.
-- **Drawdown guard:** equity below $99,500 halves targets; below $98,500 or
-  1.5% under the recorded peak flattens the book. The book is also
+- **Drawdown guard:** equity below $98,000 halves targets; below $96,000 or
+  4% under the recorded peak flattens the book. The book is also
   flattened after 2027-01-02T22:30Z to lock in the window result.
 - **Order tagging:** every trading order carries
   `client_order_id=mf1.<commit8>.<n>` (this repo's HEAD + a persistent

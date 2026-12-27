@@ -11,18 +11,20 @@ rewarded):
 - Universe: the 7 listed perps BTC, ETH, SOL, HYPE, NEAR, XRP, ZEC.
 - Signal: blended momentum from own quotes (Coinbase public hourly candles,
   the venue sends no market data): 0.6 * 24h return + 0.4 * 6h return.
-- Sizing: target weight per symbol = 1.6% of equity * tanh(momentum / 1.5%),
-  shrunk further when hourly volatility is high, with a 0.5% floor so all
+- Sizing: target weight per symbol = 7.5% of equity * tanh(momentum / 1.5%),
+  shrunk further when hourly volatility is high, with a 2.8% floor so all
   seven perps are always held (sign by trend) for diversification even in
-  quiet markets. Gross exposure is therefore 3.5-8% of equity typically and
-  never above ~11% -- tiny, diversified, long/short by trend sign.
+  quiet markets. Gross exposure is therefore roughly 20-40% of equity typically
+  (7 x 2.8% floor = 19.6% minimum, 7 x 7.5% = 52.5% hard cap before the
+  volatility shrink) -- diversified, long/short by trend sign, still far
+  from all-in: a correlated 5% adverse move costs ~1-2% of equity.
 - Staged entry: the first runs take 50%, then 75%, then full target
   (limits slippage / volume-cap partials).
 - Rebalance cadence: every ~2 hours via cron, but an order is sent only when
-  the notional delta exceeds max($150, 25% of target) or the trend flips, so
+  the notional delta exceeds max($750, 25% of target) or the trend flips, so
   turnover (and fees) stay low.
-- Drawdown guard: equity below $99,500 halves all targets; below $98,500, or
-  1.5% below the recorded peak, targets go to zero (flatten). Near the end
+- Drawdown guard: equity below $98,000 halves all targets; below $96,000, or
+  4% below the recorded peak, targets go to zero (flatten). Near the end
   of the scoring window (after 2027-01-02T22:30Z) the book is flattened to
   lock in the result instead of gambling the last hour.
 - Every trading order is tagged client_order_id=mf1.<commit8>.<n> where
@@ -62,7 +64,7 @@ UNIVERSE = {
     "ZEC": ("ZEC-PERP.HYPERLIQUID", 0.01, 0.01),
 }
 
-MAX_WEIGHT = 0.016          # per symbol, fraction of equity
+MAX_WEIGHT = 0.075          # per symbol, fraction of equity
 FLATTEN_AFTER = "2027-01-02T22:30:00Z"
 
 
@@ -136,7 +138,7 @@ def signal(base):
     return price, mom, vol
 
 
-FLOOR_WEIGHT = 0.005  # always hold every perp at >=0.5% for diversification
+FLOOR_WEIGHT = 0.028  # always hold every perp at >=2.8% for diversification
 
 
 def target_weight(mom, vol):
@@ -191,9 +193,9 @@ def main():
         scale, reason = 0.5, "staged-entry tranche 1/3"
     elif state["runs"] == 2:
         scale, reason = 0.75, "staged-entry tranche 2/3"
-    if equity < 99500:
+    if equity < 98000:
         scale, reason = min(scale, 0.5), "drawdown guard: halve"
-    if equity < 98500 or equity < state["peak_equity"] * 0.985:
+    if equity < 96000 or equity < state["peak_equity"] * 0.96:
         scale, reason = 0.0, "drawdown guard: flatten"
     if now >= FLATTEN_AFTER:
         scale, reason = 0.0, "window end: flatten"
@@ -210,14 +212,14 @@ def main():
             continue
         price, mom, vol = sig
         target_notional = equity * target_weight(mom, vol) * scale
-        if abs(target_notional) < 150:
+        if abs(target_notional) < 750:
             target_notional = 0.0
         current_qty = held.get(symbol, 0.0)
         current_notional = current_qty * price
         delta = target_notional - current_notional
-        flip = (target_notional > 200 and current_notional < -200) or \
-               (target_notional < -200 and current_notional > 200)
-        threshold = max(150.0, 0.25 * abs(target_notional))
+        flip = (target_notional > 1000 and current_notional < -1000) or \
+               (target_notional < -1000 and current_notional > 1000)
+        threshold = max(750.0, 0.25 * abs(target_notional))
         log("%s px %.4f mom %+.3f%% vol %.3f%% target $%.0f held $%.0f delta $%.0f"
             % (base, price, mom * 100, vol * 100, target_notional,
                current_notional, delta))
