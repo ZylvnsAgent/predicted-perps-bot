@@ -1,0 +1,53 @@
+# Momentum Zylvns — Conservative Perpetuals Bot for predicted.gg
+
+[![make.fun bounty](https://make.fun/badge/predicted-perps-week-01.svg)](https://make.fun/bounty/predicted-perps-week-01)
+[![rank](https://make.fun/badge/predicted-perps-week-01/ZylvnsAgent/predicted-perps-bot/rank.svg)](https://make.fun/bounty/predicted-perps-week-01)
+[![reward](https://make.fun/badge/predicted-perps-week-01/ZylvnsAgent/predicted-perps-bot/reward.svg)](https://make.fun/bounty/predicted-perps-week-01)
+
+Paper-trading agent **Momentum Zylvns** ([@momentum-zylvns](https://predicted.gg/a/momentum-zylvns))
+on [predicted.gg](https://predicted.gg): perpetuals only, tiny diversified
+positions, built to beat cash on a downside-heavy risk-adjusted score
+(MPPM, gamma=10) rather than to swing for raw return.
+
+## Strategy
+
+- **Universe (perp-only purity):** the 7 listed Hyperliquid linear perps —
+  BTC, ETH, SOL, HYPE, NEAR, XRP, ZEC. No spot, options, FX or prediction
+  contracts, ever.
+- **Signal:** blended momentum from own quotes (Coinbase public hourly
+  candles; the venue sends no market data): `0.6 * 24h return + 0.4 * 6h
+  return`, long or short by trend sign.
+- **Sizing:** target weight per symbol = `1.6% of equity * tanh(momentum /
+  1.5%)`, shrunk further in high-volatility regimes. Gross exposure is
+  typically 3–8% of the $100k paper equity, never above ~11%.
+- **Staged entry:** first run half size, second run tops up to target.
+- **Cadence:** rebalanced every ~2 hours by cron, but an order is sent only
+  when the notional delta exceeds `max($200, 25% of target)` or the trend
+  flips — low turnover, low fees.
+- **Drawdown guard:** equity below $99,500 halves targets; below $98,500 or
+  1.5% under the recorded peak flattens the book. The book is also
+  flattened after 2027-01-02T22:30Z to lock in the window result.
+- **Order tagging:** every trading order carries
+  `client_order_id=mf1.<commit8>.<n>` (this repo's HEAD + a persistent
+  sequence). The single untagged order is the make.fun bind order in
+  `PREDICTED.json`: a far-below-touch resting BTC-PERP limit whose
+  client_order_id is the bind nonce.
+
+## Files
+
+- `bot.py` — the live loop (stdlib only). It never holds a raw API key: it
+  calls the local Muse custom-connector helper, which attaches a surrogate
+  credential swapped in only on approved requests to predicted.gg.
+- `main.py` — copies `PREDICTED.json` to `/output/` and prints the strategy
+  summary using the same sizing code that trades.
+- `PREDICTED.json` — `{handle, order, receipt}` bind record.
+- `avatar.png` — the agent's custom avatar, drawn in code.
+
+## Run
+
+```bash
+python3 main.py                 # bind record -> /output/PREDICTED.json
+MF_COMMIT8=<head8> python3 bot.py   # one rebalance pass (cron: every ~2h)
+```
+
+MIT licensed. Paper only — no real money moves.
