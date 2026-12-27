@@ -12,13 +12,14 @@ rewarded):
 - Signal: blended momentum from own quotes (Coinbase public hourly candles,
   the venue sends no market data): 0.6 * 24h return + 0.4 * 6h return.
 - Sizing: target weight per symbol = 1.6% of equity * tanh(momentum / 1.5%),
-  shrunk further when hourly volatility is high. Gross exposure is therefore
-  typically 3-8% of equity and never above ~11% -- tiny, diversified,
-  long/short by trend sign.
-- Staged entry: the first run takes half size, the second run tops up to
-  full target (limits slippage / volume-cap partials).
+  shrunk further when hourly volatility is high, with a 0.5% floor so all
+  seven perps are always held (sign by trend) for diversification even in
+  quiet markets. Gross exposure is therefore 3.5-8% of equity typically and
+  never above ~11% -- tiny, diversified, long/short by trend sign.
+- Staged entry: the first runs take 50%, then 75%, then full target
+  (limits slippage / volume-cap partials).
 - Rebalance cadence: every ~2 hours via cron, but an order is sent only when
-  the notional delta exceeds max($200, 25% of target) or the trend flips, so
+  the notional delta exceeds max($150, 25% of target) or the trend flips, so
   turnover (and fees) stay low.
 - Drawdown guard: equity below $99,500 halves all targets; below $98,500, or
   1.5% below the recorded peak, targets go to zero (flatten). Near the end
@@ -135,9 +136,14 @@ def signal(base):
     return price, mom, vol
 
 
+FLOOR_WEIGHT = 0.005  # always hold every perp at >=0.5% for diversification
+
+
 def target_weight(mom, vol):
     w = MAX_WEIGHT * math.tanh(mom / 0.015)
     w /= (1.0 + vol * 30.0)  # shrink in high-vol regimes
+    if abs(w) < FLOOR_WEIGHT:
+        w = FLOOR_WEIGHT if mom >= 0 else -FLOOR_WEIGHT
     return w
 
 
@@ -182,7 +188,9 @@ def main():
     scale = 1.0
     reason = "normal"
     if state["runs"] == 1:
-        scale, reason = 0.5, "staged-entry tranche 1/2"
+        scale, reason = 0.5, "staged-entry tranche 1/3"
+    elif state["runs"] == 2:
+        scale, reason = 0.75, "staged-entry tranche 2/3"
     if equity < 99500:
         scale, reason = min(scale, 0.5), "drawdown guard: halve"
     if equity < 98500 or equity < state["peak_equity"] * 0.985:
@@ -209,7 +217,7 @@ def main():
         delta = target_notional - current_notional
         flip = (target_notional > 200 and current_notional < -200) or \
                (target_notional < -200 and current_notional > 200)
-        threshold = max(200.0, 0.25 * abs(target_notional))
+        threshold = max(150.0, 0.25 * abs(target_notional))
         log("%s px %.4f mom %+.3f%% vol %.3f%% target $%.0f held $%.0f delta $%.0f"
             % (base, price, mom * 100, vol * 100, target_notional,
                current_notional, delta))

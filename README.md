@@ -18,11 +18,13 @@ positions, built to beat cash on a downside-heavy risk-adjusted score
   candles; the venue sends no market data): `0.6 * 24h return + 0.4 * 6h
   return`, long or short by trend sign.
 - **Sizing:** target weight per symbol = `1.6% of equity * tanh(momentum /
-  1.5%)`, shrunk further in high-volatility regimes. Gross exposure is
-  typically 3–8% of the $100k paper equity, never above ~11%.
-- **Staged entry:** first run half size, second run tops up to target.
+  1.5%)`, shrunk further in high-volatility regimes, with a 0.5% floor so
+  all seven perps are always held (sign by trend) for diversification even
+  in quiet markets. Gross exposure is typically 3.5–8% of the $100k paper
+  equity, never above ~11%.
+- **Staged entry:** first runs take 50%, then 75%, then full target.
 - **Cadence:** rebalanced every ~2 hours by cron, but an order is sent only
-  when the notional delta exceeds `max($200, 25% of target)` or the trend
+  when the notional delta exceeds `max($150, 25% of target)` or the trend
   flips — low turnover, low fees.
 - **Drawdown guard:** equity below $99,500 halves targets; below $98,500 or
   1.5% under the recorded peak flattens the book. The book is also
