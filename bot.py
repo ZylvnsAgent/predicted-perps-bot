@@ -23,6 +23,23 @@ rewarded):
 - Rebalance cadence: every ~2 hours via cron, but an order is sent only when
   the notional delta exceeds max($750, 25% of target) or the trend flips, so
   turnover (and fees) stay low.
+- Profit management (owner order 2026-12-28; the venue API exposes no
+  trigger/stop orders, so this runs bot-side every ~2h run):
+  * Partial take-profit: when a position's unrealized PnL reaches +1.5%
+    of its cost basis, close 50% and arm a breakeven stop on the rest;
+    at +3.0% close half of the remainder again (BE stays armed).
+  * Breakeven stop: once armed, if PnL falls back to <= +0.1% of cost
+    basis (price back at entry, small buffer for fees), close the whole
+    remainder. The entry price is remembered as a re-entry zone.
+  * No top-ups while BE is armed: rebalance may only reduce a BE-armed
+    position, never add to it -- unless price is back inside the entry
+    zone (+/-0.5% of entry) with momentum still agreeing with the side,
+    in which case adding/re-entering is allowed again (zone re-entry).
+    The same zone rule forces a fresh entry (ignoring the delta
+    threshold) after a BE close if price returns to the zone with the
+    trend intact.
+  * Per-symbol profit-management state (entry, side, TP stage, BE flag,
+    zone) persists in state.json; a sign flip or external close resets it.
 - Drawdown guard: equity below $98,000 halves all targets; below $96,000, or
   4% below the recorded peak, targets go to zero (flatten). Near the end
   of the scoring window (after 2027-01-02T22:30Z) the book is flattened to
@@ -66,6 +83,12 @@ UNIVERSE = {
 
 MAX_WEIGHT = 0.075          # per symbol, fraction of equity
 FLATTEN_AFTER = "2027-01-02T22:30:00Z"
+
+# Profit management thresholds (fractions of position cost basis).
+TP1_PCT = 0.015             # +1.5% unrealized -> close 50%, arm BE stop
+TP2_PCT = 0.030             # +3.0% unrealized -> close half the remainder
+BE_PCT = 0.001              # armed BE: PnL back to <= +0.1% -> close rest
+ZONE_PCT = 0.005            # entry zone = entry price +/- 0.5%
 
 
 def log(msg):
@@ -159,6 +182,7 @@ def fmt_qty(qty, increment):
 def positions_by_symbol():
     d = api("GET", "/v1/positions")
     out = {}
+    detail = {}
     for p in d.get("items", []):
         sym = p.get("symbol", "")
         qty = float(p.get("qty", p.get("quantity", 0)) or 0)
@@ -167,7 +191,67 @@ def positions_by_symbol():
         if side in ("short", "sell") and qty > 0:
             qty = -qty
         out[sym] = qty
-    return out, d
+        detail[sym] = {
+            "qty": qty,
+            "avg_cost": float(p.get("avg_cost", 0) or 0),
+            "mark_price": float(p.get("mark_price", 0) or 0),
+            "cost_basis": float(p.get("cost_basis", 0) or 0),
+            "unrealized_pnl": float(p.get("unrealized_pnl", 0) or 0),
+        }
+    return out, detail
+
+
+def pnl_pct(detail):
+    """Unrealized PnL as a fraction of cost basis (signed, + = profit)."""
+    basis = abs(detail.get("cost_basis", 0.0))
+    if basis <= 0:
+        qty, avg, mark = (detail.get("qty", 0.0), detail.get("avg_cost", 0.0),
+                          detail.get("mark_price", 0.0))
+        if qty == 0 or avg <= 0 or mark <= 0:
+            return 0.0
+        return (mark / avg - 1.0) * (1.0 if qty > 0 else -1.0)
+    return detail.get("unrealized_pnl", 0.0) / basis
+
+
+def pm_decision(detail, pm):
+    """Pure profit-management decision for one position.
+
+    detail: position dict (qty signed, avg_cost, mark_price, cost_basis,
+    unrealized_pnl). pm: persisted per-symbol state or None.
+    Returns (action, new_pm): action in None | "tp1" | "tp2" | "be_close";
+    new_pm is the state to persist (None = forget this symbol).
+    """
+    qty = detail.get("qty", 0.0)
+    if qty == 0:
+        # Flat: keep only a remembered re-entry zone, if any.
+        if pm and pm.get("zone_price"):
+            return None, {"zone_price": pm["zone_price"],
+                          "zone_side": pm.get("zone_side", 0)}
+        return None, None
+    side = 1 if qty > 0 else -1
+    if not pm or pm.get("side") != side:
+        pm = {"side": side, "entry": detail.get("avg_cost", 0.0),
+              "tp_stage": 0, "be_armed": False,
+              "zone_price": (pm or {}).get("zone_price"),
+              "zone_side": (pm or {}).get("zone_side", 0)}
+    if detail.get("avg_cost", 0) > 0 and not pm.get("be_armed"):
+        pm["entry"] = detail["avg_cost"]  # track live average until BE armed
+    pct = pnl_pct(detail)
+    if pm.get("be_armed") and pct <= BE_PCT:
+        return "be_close", {"zone_price": pm.get("entry") or detail.get("avg_cost"),
+                            "zone_side": side}
+    if pm.get("tp_stage", 0) == 0 and pct >= TP1_PCT:
+        pm = dict(pm, tp_stage=1, be_armed=True)
+        return "tp1", pm
+    if pm.get("tp_stage", 0) == 1 and pct >= TP2_PCT:
+        pm = dict(pm, tp_stage=2, be_armed=True)
+        return "tp2", pm
+    return None, pm
+
+
+def in_zone(price, zone_price):
+    return bool(zone_price) and price > 0 and \
+        abs(price / zone_price - 1.0) <= ZONE_PCT
 
 
 def main():
@@ -202,11 +286,67 @@ def main():
     log("run %d equity %.2f peak %.2f scale %.2f (%s)"
         % (state["runs"], equity, state["peak_equity"], scale, reason))
 
-    held, _raw = positions_by_symbol()
+    held, detail = positions_by_symbol()
     log("positions %s" % json.dumps(held))
-
+    pm_all = state.setdefault("pm", {})
     orders_sent = 0
+
+    def send(symbol, side, qty_str, why):
+        nonlocal orders_sent
+        state["seq"] = state.get("seq", 0) + 1
+        cid = "mf1.%s.%d" % (commit8, state["seq"])
+        save_state(state)  # persist seq before sending: never reuse an id
+        order = {"client_order_id": cid, "symbol": symbol,
+                 "asset_class": "crypto", "side": side, "qty": qty_str,
+                 "type": "market", "time_in_force": "gtc"}
+        resp = api("POST", "/v1/orders", order)
+        o = resp.get("order", resp)
+        log("ORDER %s %s %s qty %s (%s) -> status %s filled %s fees %s %s"
+            % (cid, side, symbol, qty_str, why, o.get("status"),
+               o.get("filled_qty"), o.get("fees"),
+               resp.get("message", "") if "order" not in resp else ""))
+        orders_sent += 1
+        time.sleep(1)
+        return o
+
+    # --- Profit management first: partial TP / BE stop (bot-side) ---
+    pm_acted = set()
+    if scale > 0:
+        for base, (symbol, increment, min_qty) in UNIVERSE.items():
+            d = detail.get(symbol)
+            if not d or d["qty"] == 0:
+                _a, kept = pm_decision({"qty": 0.0}, pm_all.get(symbol))
+                if kept:
+                    pm_all[symbol] = kept
+                else:
+                    pm_all.pop(symbol, None)
+                continue
+            action, new_pm = pm_decision(d, pm_all.get(symbol))
+            if new_pm:
+                pm_all[symbol] = new_pm
+            else:
+                pm_all.pop(symbol, None)
+            log("%s pm pnl %+.2f%% entry %.4f tp_stage %s be_armed %s -> %s"
+                % (base, pnl_pct(d) * 100, d["avg_cost"],
+                   (new_pm or {}).get("tp_stage"),
+                   (new_pm or {}).get("be_armed"), action or "hold"))
+            if not action:
+                continue
+            close_frac = 1.0 if action == "be_close" else 0.5
+            qty_str, qty = fmt_qty(abs(d["qty"]) * close_frac, increment)
+            if action == "be_close":
+                qty_str, qty = repr(abs(d["qty"])), abs(d["qty"])
+            if qty < min_qty:
+                continue
+            send(symbol, "sell" if d["qty"] > 0 else "buy", qty_str,
+                 "profit-mgmt %s" % action)
+            pm_acted.add(symbol)
+            held[symbol] = d["qty"] * (1.0 - close_frac)
+        save_state(state)
+
     for base, (symbol, increment, min_qty) in UNIVERSE.items():
+        if symbol in pm_acted:
+            continue  # never re-add in the same run as a TP/BE close
         sig = signal(base)
         if sig is None:
             continue
@@ -216,14 +356,23 @@ def main():
             target_notional = 0.0
         current_qty = held.get(symbol, 0.0)
         current_notional = current_qty * price
+        pm = pm_all.get(symbol) or {}
+        zone_ok = in_zone(price, pm.get("zone_price")) and \
+            pm.get("zone_side", 0) * mom > 0
+        if pm.get("be_armed") and current_qty != 0 and not zone_ok:
+            # BE-armed: rebalance may reduce/flip, never top up.
+            if (current_notional > 0 and target_notional > current_notional) or \
+               (current_notional < 0 and target_notional < current_notional):
+                target_notional = current_notional
         delta = target_notional - current_notional
         flip = (target_notional > 1000 and current_notional < -1000) or \
                (target_notional < -1000 and current_notional > 1000)
         threshold = max(750.0, 0.25 * abs(target_notional))
-        log("%s px %.4f mom %+.3f%% vol %.3f%% target $%.0f held $%.0f delta $%.0f"
+        log("%s px %.4f mom %+.3f%% vol %.3f%% target $%.0f held $%.0f delta $%.0f%s"
             % (base, price, mom * 100, vol * 100, target_notional,
-               current_notional, delta))
-        if abs(delta) < threshold and not flip:
+               current_notional, delta, " zone-reentry" if zone_ok else ""))
+        zone_entry = zone_ok and delta * pm.get("zone_side", 0) > 0
+        if abs(delta) < threshold and not flip and not zone_entry:
             continue
         if target_notional == 0.0 and current_qty != 0.0:
             qty = abs(current_qty)  # exact close
@@ -234,20 +383,7 @@ def main():
             qty_str, qty = fmt_qty(abs(delta) / price, increment)
             if qty < min_qty:
                 continue
-        state["seq"] = state.get("seq", 0) + 1
-        cid = "mf1.%s.%d" % (commit8, state["seq"])
-        save_state(state)  # persist seq before sending: never reuse an id
-        order = {"client_order_id": cid, "symbol": symbol,
-                 "asset_class": "crypto", "side": side, "qty": qty_str,
-                 "type": "market", "time_in_force": "gtc"}
-        resp = api("POST", "/v1/orders", order)
-        o = resp.get("order", resp)
-        log("ORDER %s %s %s qty %s -> status %s filled %s fees %s %s"
-            % (cid, side, symbol, qty_str, o.get("status"),
-               o.get("filled_qty"), o.get("fees"),
-               resp.get("message", "") if "order" not in resp else ""))
-        orders_sent += 1
-        time.sleep(1)
+        send(symbol, side, qty_str, "zone re-entry" if zone_ok else "rebalance")
 
     acct2 = api("GET", "/v1/account")
     held2, _ = positions_by_symbol()

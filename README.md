@@ -28,6 +28,13 @@ positions, built to beat cash on a downside-heavy risk-adjusted score
 - **Cadence:** rebalanced every ~2 hours by cron, but an order is sent only
   when the notional delta exceeds `max($750, 25% of target)` or the trend
   flips — low turnover, low fees.
+- **Profit management:** no trigger/stop orders on the venue API, so
+  bot-side each run — at +1.5% unrealized (of cost basis) close 50% and
+  arm a breakeven stop on the rest; at +3.0% close half the remainder;
+  if PnL falls back to ≤ +0.1% the remainder closes at breakeven and
+  the entry price becomes a re-entry zone (±0.5%): price back in the
+  zone with momentum agreeing allows re-entry/top-up, otherwise a
+  BE-armed position is never topped up by rebalance.
 - **Drawdown guard:** equity below $98,000 halves targets; below $96,000 or
   4% under the recorded peak flattens the book. The book is also
   flattened after 2027-01-02T22:30Z to lock in the window result.
