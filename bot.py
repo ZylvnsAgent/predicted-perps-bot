@@ -75,9 +75,16 @@ rewarded):
   (2026-12-23 15:00Z) to swing high 50,681.33 (2026-12-25 10:00Z),
   fib 0.618 = 50,681.33 - 0.618 * 4,608.23 = ~47,833 -- above the
   old 47,200 partial-TP area, so it replaces it: at/below ~47,833
-  the entire BTC short is closed and no new layer short is opened
-  until price layers back above the 48,588 rejection level (a fresh
-  layering cycle). Generic TP/BE profit management also applies (its
+  the entire BTC short is closed AND the position reverses long
+  (owner order 2026-12-29) -- ~5% of equity, up to the 7.5% cap if
+  flow shows the absorption signature at the fib; the reverse weight
+  is frozen at entry. Generic TP/BE applies to the reverse long
+  (TP stages scale its target down, a BE close ends it). Sustained
+  below 47,200 (2 consecutive runs) invalidates and closes the
+  reverse long. No new layer short until price layers back above
+  the 48,588 rejection level, which resets the whole cycle (the
+  reverse long flips back into the layering short). Generic TP/BE
+  profit management also applies to the short (its
   TP stages scale the layer target down, a BE close blocks re-entry
   until price layers above the BE zone). Absorption-bullish flow
   pauses adding (existing short held, never trimmed by the pause).
@@ -169,6 +176,10 @@ LAYER_INVALID = 50300.0     # sustained (2 runs) above -> close
 FIB_SWING_LOW = 46073.10
 FIB_SWING_HIGH = 50681.33
 LAYER_TP = FIB_SWING_HIGH - 0.618 * (FIB_SWING_HIGH - FIB_SWING_LOW)  # ~47,833
+# Reverse long at the fib TP (owner order 2026-12-29).
+REV_WEIGHT = 0.05           # reverse long target, fraction of equity
+REV_WEIGHT_ABSORPTION = MAX_WEIGHT  # 7.5% cap on absorption signature
+REV_INVALID = FLIP_TP       # sustained (2 runs) below 47,200 closes it
 
 
 def log(msg):
@@ -485,7 +496,20 @@ def layer_decision(price, qty, layer, equity, scale, flow="neutral",
         return None, layer, "layer inactive (guard/flatten)"
     current = qty * price
     cap = equity * LAYER_CAP * scale
-    if price > LAYER_INVALID:
+    pm = pm or {}
+    # Cycle reset: price back above the rejection level ends the
+    # fib-TP / reverse-long phase; layering short starts fresh (a
+    # held reverse long flips into it via the normal tier target).
+    if price >= FLIP_REJECT and (layer.get("tp_done")
+                                 or layer.get("rev_long")
+                                 or layer.get("rev_done")):
+        layer["tp_done"] = False
+        layer["rev_long"] = False
+        layer["rev_done"] = False
+        layer["rev_weight"] = 0.0
+        layer["rev_under_runs"] = 0
+        layer["initial_qty"] = abs(qty) if qty < 0 else 0.0
+    if price > LAYER_INVALID and not layer.get("rev_long"):
         layer["over_runs"] = int(layer.get("over_runs", 0) or 0) + 1
         if layer["over_runs"] >= 2:
             return 0.0, {"over_runs": layer["over_runs"]}, \
@@ -496,23 +520,51 @@ def layer_decision(price, qty, layer, equity, scale, flow="neutral",
     if qty < 0:
         layer["initial_qty"] = max(float(layer.get("initial_qty", 0) or 0),
                                    abs(qty))
-    if price >= FLIP_REJECT:
-        if layer.get("tp_done"):
-            layer["initial_qty"] = abs(qty) if qty < 0 else 0.0
-        layer["tp_done"] = False
-    # Full TP at/below fib 0.618 (~47,833): close the entire short;
-    # no new layer short until price layers back above the rejection
-    # level (tp_done resets at/above FLIP_REJECT, above).
+    # Full TP at/below fib 0.618 (~47,833) reverses long: close the
+    # entire short and open ~5% long (7.5% cap on absorption), one
+    # net order via the caller's delta. The reverse weight freezes
+    # at entry; generic TP stages scale the target down; a BE close
+    # (flat while rev_long) or sustained below 47,200 ends it, and
+    # no re-short until the cycle reset at/above FLIP_REJECT.
     if layer.get("tp_done") or price <= LAYER_TP:
         layer["tp_done"] = True
-        if qty < 0:
+        if layer.get("rev_done"):
             return 0.0, layer, \
-                "layer FULL TP fib0.618 %.0f: close entire short" % LAYER_TP
-        return 0.0, layer, "layer full TP done: flat, no new short"
+                "layer reverse long done: flat, no re-short"
+        if not layer.get("rev_long"):
+            layer["rev_long"] = True
+            layer["rev_weight"] = REV_WEIGHT_ABSORPTION \
+                if flow == "absorption" else REV_WEIGHT
+            layer["rev_under_runs"] = 0
+            return equity * layer["rev_weight"] * scale, layer, \
+                "layer FULL TP fib0.618 %.0f: close short, REVERSE " \
+                "long %.1f%% (%s)" % (LAYER_TP,
+                                      layer["rev_weight"] * 100, flow)
+        if qty <= 0:
+            # BE stop (or external close) ended the reverse long.
+            layer["rev_long"] = False
+            layer["rev_done"] = True
+            return 0.0, layer, "layer reverse long closed (BE): flat"
+        if price < REV_INVALID:
+            layer["rev_under_runs"] = \
+                int(layer.get("rev_under_runs", 0) or 0) + 1
+            if layer["rev_under_runs"] >= 2:
+                layer["rev_long"] = False
+                layer["rev_done"] = True
+                return 0.0, layer, \
+                    "layer reverse invalidated: sustained below " \
+                    "47200, close long"
+            return min(current, equity * MAX_WEIGHT * scale), layer, \
+                "layer reverse below 47200 run 1: hold, no add"
+        layer["rev_under_runs"] = 0
+        tier = float(layer.get("rev_weight", REV_WEIGHT) or REV_WEIGHT)
+        if pm.get("side") == 1:
+            tier *= 0.5 ** int(pm.get("tp_stage", 0) or 0)
+        return equity * tier * scale, layer, \
+            "layer reverse long hold %.1f%%" % (tier * 100)
     if price > LAYER_STOP_ADD:
         return (max(current, -cap) if qty < 0 else 0.0), layer, \
             "layer above 50000: stop adding, hold"
-    pm = pm or {}
     if qty == 0 and pm.get("zone_side") == -1 and pm.get("zone_price") \
             and price <= pm["zone_price"] * (1.0 + ZONE_PCT):
         return 0.0, layer, "layer BE zone: no re-entry yet"
