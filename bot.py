@@ -52,6 +52,20 @@ rewarded):
   plan governs BTC instead of generic profit management; above the zone,
   layered longs are held (momentum may not flip them) and generic
   TP/BE applies. Other symbols are unchanged.
+- Absorption vs exhaustion gate on POI long layers (owner order
+  2026-12-28): the venue API sends no market data at all (no bars, no
+  volume, no orderflow/delta), so this uses the same Coinbase hourly
+  OHLCV the momentum signal already reads -- total volume only, never
+  buy/sell delta, which is the stated limitation. Over the last 6
+  hourly candles: absorption = heavy selling (red-candle volume share
+  >= 60% and total volume >= 1.2x the prior-24h hourly median) while
+  price holds (window low at/above the zone bottom, last close in the
+  upper part of its range or rebounded >= 0.15% off the window low)
+  -> full long layer. Exhaustion/weak grind = low volume (< 0.8x
+  median) drifting down with closes near candle lows, or heavy selling
+  still making fresh lows through the zone -> no new long layer this
+  run (short TP still happens; an existing layered long is never
+  trimmed). Anything else (neutral, or no candle data) -> half tier.
 - Drawdown guard: equity below $98,000 halves all targets; below $96,000, or
   4% below the recorded peak, targets go to zero (flatten). Near the end
   of the scoring window (after 2027-01-02T22:30Z) the book is flattened to
@@ -149,17 +163,62 @@ def save_state(state):
         json.dump(state, f, indent=1)
 
 
-def candles(base):
-    """Hourly closes (oldest first) from Coinbase public API."""
+def candle_rows(base):
+    """Hourly [time, low, high, open, close, volume] rows, oldest first,
+    from Coinbase public API (the venue sends no market data)."""
     end = int(time.time())
     start = end - 50 * 3600
     url = ("https://api.exchange.coinbase.com/products/%s-USD/candles"
            "?granularity=3600&start=%d&end=%d" % (base, start, end))
     req = urllib.request.Request(url, headers={"User-Agent": "momentum-zylvns/1.0"})
     with urllib.request.urlopen(req, timeout=20) as r:
-        rows = json.load(r)  # [time, low, high, open, close, volume], newest first
+        rows = json.load(r)  # newest first
     rows.sort(key=lambda x: x[0])
-    return [float(x[4]) for x in rows]
+    return [[float(v) for v in x] for x in rows]
+
+
+def candles(base):
+    """Hourly closes (oldest first) from Coinbase public API."""
+    return [x[4] for x in candle_rows(base)]
+
+
+def flow_signature(rows):
+    """Absorption vs exhaustion proxy from hourly OHLCV rows.
+
+    Total volume only -- no buy/sell delta exists in this feed, so
+    "heavy selling" is approximated by red-candle volume share.
+    Returns (label, detail): label in absorption | exhaustion |
+    neutral | unknown.
+    """
+    if not rows or len(rows) < 30:
+        return "unknown", {}
+    win = rows[-6:]
+    prior_vols = sorted(x[5] for x in rows[-30:-6])
+    median_vol = prior_vols[len(prior_vols) // 2] or 1.0
+    total_vol = sum(x[5] for x in win)
+    red_vol = sum(x[5] for x in win if x[4] < x[3])
+    red_share = red_vol / total_vol if total_vol > 0 else 0.0
+    vol_ratio = (total_vol / len(win)) / median_vol
+    win_low = min(x[1] for x in win)
+    last = win[-1]
+    rng = last[2] - last[1]
+    close_pos = (last[4] - last[1]) / rng if rng > 0 else 0.5
+    rebound = last[4] / win_low - 1.0 if win_low > 0 else 0.0
+    drift = last[4] / win[0][3] - 1.0 if win[0][3] > 0 else 0.0
+    detail = {"red_share": round(red_share, 3),
+              "vol_ratio": round(vol_ratio, 2),
+              "close_pos": round(close_pos, 2),
+              "rebound_pct": round(rebound * 100, 3),
+              "drift_pct": round(drift * 100, 3)}
+    heavy_selling = red_share >= 0.60 and vol_ratio >= 1.2
+    holds = win_low >= POI_LO and (close_pos >= 0.35 or rebound >= 0.0015)
+    if heavy_selling and holds:
+        return "absorption", detail
+    weak_grind = vol_ratio < 0.8 and drift < 0 and close_pos < 0.35
+    still_falling = heavy_selling and not holds
+    if weak_grind or still_falling:
+        return "exhaustion", detail
+    return "neutral", detail
 
 
 def signal(base):
@@ -274,7 +333,7 @@ def in_zone(price, zone_price):
         abs(price / zone_price - 1.0) <= ZONE_PCT
 
 
-def poi_decision(price, qty, poi, equity, scale):
+def poi_decision(price, qty, poi, equity, scale, flow="absorption"):
     """Pure BTC POI overlay decision.
 
     Returns (target_notional or None, new_poi or None, label).
@@ -320,10 +379,19 @@ def poi_decision(price, qty, poi, equity, scale):
             return -0.5 * initial * price, poi, "poi TP short 50% top zone"
         return (min(current, cap) if qty > 0 else 0.0), poi, \
             "poi top zone: wait deeper for longs"
-    target = equity * POI_LONG_WEIGHT[stage] * scale
+    # Absorption gate: full layer only on absorption; exhaustion delays
+    # the layer (short TP to flat still happens, existing long kept);
+    # neutral/unknown takes half the tier.
+    if flow == "exhaustion":
+        target = min(current, cap) if qty > 0 else 0.0
+        return target, poi, "poi exhaustion: long layer delayed stage %d" % stage
+    tier = POI_LONG_WEIGHT[stage]
+    if flow != "absorption":
+        tier *= 0.5
+    target = equity * tier * scale
     if qty > 0:  # never trim a layered long on an in-zone bounce
         target = max(target, min(current, cap))
-    return target, poi, "poi layer long stage %d" % stage
+    return target, poi, "poi layer long stage %d (%s)" % (stage, flow)
 
 
 def main():
@@ -438,9 +506,16 @@ def main():
         poi_label = None
         poi_governs = False
         if base == "BTC":
+            flow, flow_detail = "absorption", {}
+            if price <= POI_HI:
+                try:
+                    flow, flow_detail = flow_signature(candle_rows("BTC"))
+                except Exception as exc:
+                    flow, flow_detail = "unknown", {"error": str(exc)[:80]}
+                log("BTC flow %s %s" % (flow, json.dumps(flow_detail)))
             poi_target, new_poi, poi_label = poi_decision(
                 price, held.get(symbol, 0.0),
-                state.get("btc_poi"), equity, scale)
+                state.get("btc_poi"), equity, scale, flow)
             if new_poi:
                 state["btc_poi"] = new_poi
             else:
