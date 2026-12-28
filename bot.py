@@ -52,6 +52,17 @@ rewarded):
   plan governs BTC instead of generic profit management; above the zone,
   layered longs are held (momentum may not flip them) and generic
   TP/BE applies. Other symbols are unchanged.
+- Flip-short setup after POI invalidation (owner order 2026-12-28,
+  GoldasT chart): BTC rejected at the box top ~48,588 with an arc
+  down toward ~47,200. Once the POI long plan is invalidated and
+  price is below the 48,588 rejection level, target a BTC short of
+  ~5% of equity (7.5% cap) unless flow is absorption-bullish or
+  momentum has turned up (> +0.5%); absorption/up-momentum holds any
+  existing flip short but adds nothing. Partial TP: at/below 47,200
+  close half the initial flip short once and keep the reduced size
+  (generic TP/BE profit management also applies to the flip short).
+  Invalidation: a reclaim above 48,669 closes the flip short and
+  restores normal POI logic.
 - Absorption vs exhaustion gate on POI long layers (owner order
   2026-12-28): the venue API sends no market data at all (no bars, no
   volume, no orderflow/delta), so this uses the same Coinbase hourly
@@ -123,6 +134,11 @@ POI_INVALID = POI_LO * 0.997        # break below zone + 0.3% buffer
 # Depth thresholds -> stage: 1 top, 2 mid, 3 lower, 4 near bottom.
 POI_STAGES = [(48669.0, 1), (48422.0, 2), (48300.0, 3), (48200.0, 4)]
 POI_LONG_WEIGHT = {2: 0.025, 3: 0.05, 4: MAX_WEIGHT}  # layered long tiers
+# Flip-short setup after POI invalidation (GoldasT rejection chart).
+FLIP_REJECT = 48588.0       # box-top rejection level
+FLIP_TP = 47200.0           # arc target: partial TP area
+FLIP_WEIGHT = 0.05          # short target, fraction of equity (cap 7.5%)
+FLIP_MOM_BLOCK = 0.005      # momentum above +0.5% blocks new flip shorts
 
 
 def log(msg):
@@ -333,7 +349,7 @@ def in_zone(price, zone_price):
         abs(price / zone_price - 1.0) <= ZONE_PCT
 
 
-def poi_decision(price, qty, poi, equity, scale, flow="absorption"):
+def poi_decision(price, qty, poi, equity, scale, flow="absorption", mom=0.0):
     """Pure BTC POI overlay decision.
 
     Returns (target_notional or None, new_poi or None, label).
@@ -347,8 +363,31 @@ def poi_decision(price, qty, poi, equity, scale, flow="absorption"):
         return None, (poi or None), "poi inactive (guard/flatten)"
     if poi.get("invalidated"):
         if price > POI_HI:
+            if qty < 0:  # flip short stopped by reclaim; POI logic resumes
+                return 0.0, None, "flip short invalidated: reclaim above zone"
             return None, None, "poi reset after reclaim"
-        return 0.0, poi, "poi invalidated: stay flat"
+        # Flip-short setup: rejection at 48,588, arc toward 47,200.
+        cap = equity * MAX_WEIGHT * scale
+        current = qty * price
+        if price > FLIP_REJECT:
+            return 0.0, poi, "poi invalidated: in rejection zone, flat"
+        if flow == "absorption" or mom > FLIP_MOM_BLOCK:
+            target = max(current, -cap) if qty < 0 else 0.0
+            return target, poi, "flip short blocked (absorption/up-momentum)"
+        if poi.get("flip_tp_done"):
+            initial = float(poi.get("flip_initial_qty", 0.0) or 0.0)
+            if initial > 0:
+                return -0.5 * initial * price, poi, \
+                    "flip short TP done: hold reduced half"
+        target = -equity * min(FLIP_WEIGHT, MAX_WEIGHT) * scale
+        if not poi.get("flip_initial_qty"):
+            poi["flip_initial_qty"] = abs(target) / price
+        poi["flip_short"] = True
+        if price <= FLIP_TP:
+            poi["flip_tp_done"] = True
+            return -0.5 * poi["flip_initial_qty"] * price, poi, \
+                "flip short partial TP at 47200 area"
+        return target, poi, "flip short below 48588 rejection"
     if price < POI_INVALID:
         # Zone failed: close whatever is on (longs stopped, shorts take
         # profit), no longs until a reclaim of the zone top.
@@ -454,7 +493,10 @@ def main():
     btc_sig = signal("BTC")
     if btc_sig is not None:
         signals["BTC"] = btc_sig
-    btc_poi_governs = btc_sig is not None and btc_sig[0] <= POI_HI
+    # Generic TP/BE still applies to a flip short (POI invalidated);
+    # it is skipped only while the POI long plan itself governs BTC.
+    btc_poi_governs = btc_sig is not None and btc_sig[0] <= POI_HI and \
+        not (state.get("btc_poi") or {}).get("invalidated")
 
     # --- Profit management first: partial TP / BE stop (bot-side) ---
     pm_acted = set()
@@ -515,7 +557,7 @@ def main():
                 log("BTC flow %s %s" % (flow, json.dumps(flow_detail)))
             poi_target, new_poi, poi_label = poi_decision(
                 price, held.get(symbol, 0.0),
-                state.get("btc_poi"), equity, scale, flow)
+                state.get("btc_poi"), equity, scale, flow, mom)
             if new_poi:
                 state["btc_poi"] = new_poi
             else:
@@ -535,7 +577,7 @@ def main():
         zone_ok = in_zone(price, pm.get("zone_price")) and \
             pm.get("zone_side", 0) * mom > 0
         if pm.get("be_armed") and current_qty != 0 and not zone_ok \
-                and not poi_governs:
+                and not (poi_governs and not (poi_label or "").startswith("flip")):
             # BE-armed: rebalance may reduce/flip, never top up.
             if (current_notional > 0 and target_notional > current_notional) or \
                (current_notional < 0 and target_notional < current_notional):
