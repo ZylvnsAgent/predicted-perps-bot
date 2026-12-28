@@ -69,8 +69,15 @@ rewarded):
   48,588-49,200, 10% at 49,200-49,700, 12.5% cap at 49,700-50,000
   (per-symbol cap overridden for BTC layering only; drawdown/gross
   scale still applies). Above 50,000 stop adding; sustained above
-  50,300 (2 consecutive runs) invalidates and closes. Partial TP half
-  at/below 47,200; generic TP/BE profit management also applies (its
+  50,300 (2 consecutive runs) invalidates and closes. Full TP at the
+  0.618 Fibonacci retracement of the swing that preceded the drop
+  (owner order 2026-12-29): Coinbase hourly swing low 46,073.10
+  (2026-12-23 15:00Z) to swing high 50,681.33 (2026-12-25 10:00Z),
+  fib 0.618 = 50,681.33 - 0.618 * 4,608.23 = ~47,833 -- above the
+  old 47,200 partial-TP area, so it replaces it: at/below ~47,833
+  the entire BTC short is closed and no new layer short is opened
+  until price layers back above the 48,588 rejection level (a fresh
+  layering cycle). Generic TP/BE profit management also applies (its
   TP stages scale the layer target down, a BE close blocks re-entry
   until price layers above the BE zone). Absorption-bullish flow
   pauses adding (existing short held, never trimmed by the pause).
@@ -156,7 +163,12 @@ LAYER_TIERS = [(48588.0, 0.05), (49200.0, 0.075), (49700.0, 0.10),
 LAYER_CAP = 0.125
 LAYER_STOP_ADD = 50000.0
 LAYER_INVALID = 50300.0     # sustained (2 runs) above -> close
-LAYER_TP = 47200.0
+# Full TP at fib 0.618 of the pre-drop swing (Coinbase hourly):
+# swing low 46,073.10 (2026-12-23 15:00Z) -> swing high 50,681.33
+# (2026-12-25 10:00Z). Replaces the old 47,200 partial TP (fib is higher).
+FIB_SWING_LOW = 46073.10
+FIB_SWING_HIGH = 50681.33
+LAYER_TP = FIB_SWING_HIGH - 0.618 * (FIB_SWING_HIGH - FIB_SWING_LOW)  # ~47,833
 
 
 def log(msg):
@@ -485,17 +497,18 @@ def layer_decision(price, qty, layer, equity, scale, flow="neutral",
         layer["initial_qty"] = max(float(layer.get("initial_qty", 0) or 0),
                                    abs(qty))
     if price >= FLIP_REJECT:
+        if layer.get("tp_done"):
+            layer["initial_qty"] = abs(qty) if qty < 0 else 0.0
         layer["tp_done"] = False
-    # Partial TP at/below 47,200: half the initial short, held reduced
-    # until price layers back above the rejection level.
+    # Full TP at/below fib 0.618 (~47,833): close the entire short;
+    # no new layer short until price layers back above the rejection
+    # level (tp_done resets at/above FLIP_REJECT, above).
     if layer.get("tp_done") or price <= LAYER_TP:
-        initial = float(layer.get("initial_qty", 0) or 0)
-        if qty < 0 and initial > 0:
-            layer["tp_done"] = True
-            return -0.5 * initial * price, layer, \
-                "layer partial TP 47200: hold reduced half"
-        if price <= LAYER_TP and qty >= 0:
-            return 0.0, layer, "layer at TP area flat: no new short"
+        layer["tp_done"] = True
+        if qty < 0:
+            return 0.0, layer, \
+                "layer FULL TP fib0.618 %.0f: close entire short" % LAYER_TP
+        return 0.0, layer, "layer full TP done: flat, no new short"
     if price > LAYER_STOP_ADD:
         return (max(current, -cap) if qty < 0 else 0.0), layer, \
             "layer above 50000: stop adding, hold"
