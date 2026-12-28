@@ -63,6 +63,17 @@ rewarded):
   (generic TP/BE profit management also applies to the flip short).
   Invalidation: a reclaim above 48,669 closes the flip short and
   restores normal POI logic.
+- BTC layering short to 50k (owner order 2026-12-28, supersedes the
+  POI-long/flip-short BTC plan): scale into a BTC short as price rises
+  toward 50,000 -- target 5% of equity below 48,588, 7.5% at
+  48,588-49,200, 10% at 49,200-49,700, 12.5% cap at 49,700-50,000
+  (per-symbol cap overridden for BTC layering only; drawdown/gross
+  scale still applies). Above 50,000 stop adding; sustained above
+  50,300 (2 consecutive runs) invalidates and closes. Partial TP half
+  at/below 47,200; generic TP/BE profit management also applies (its
+  TP stages scale the layer target down, a BE close blocks re-entry
+  until price layers above the BE zone). Absorption-bullish flow
+  pauses adding (existing short held, never trimmed by the pause).
 - Absorption vs exhaustion gate on POI long layers (owner order
   2026-12-28): the venue API sends no market data at all (no bars, no
   volume, no orderflow/delta), so this uses the same Coinbase hourly
@@ -139,6 +150,13 @@ FLIP_REJECT = 48588.0       # box-top rejection level
 FLIP_TP = 47200.0           # arc target: partial TP area
 FLIP_WEIGHT = 0.05          # short target, fraction of equity (cap 7.5%)
 FLIP_MOM_BLOCK = 0.005      # momentum above +0.5% blocks new flip shorts
+# BTC layering short to 50k (owner order 2026-12-28).
+LAYER_TIERS = [(48588.0, 0.05), (49200.0, 0.075), (49700.0, 0.10),
+               (50000.0, 0.125)]  # price below bound -> short weight
+LAYER_CAP = 0.125
+LAYER_STOP_ADD = 50000.0
+LAYER_INVALID = 50300.0     # sustained (2 runs) above -> close
+LAYER_TP = 47200.0
 
 
 def log(msg):
@@ -433,6 +451,71 @@ def poi_decision(price, qty, poi, equity, scale, flow="absorption", mom=0.0):
     return target, poi, "poi layer long stage %d (%s)" % (stage, flow)
 
 
+def layer_weight(price):
+    for bound, w in LAYER_TIERS:
+        if price < bound:
+            return w
+    return LAYER_CAP
+
+
+def layer_decision(price, qty, layer, equity, scale, flow="neutral",
+                   pm=None):
+    """Pure BTC layering-short decision (supersedes POI/flip for BTC).
+
+    Returns (target_notional or None, new_layer, label). None = overlay
+    released (guard/flatten), caller falls back to momentum/flatten.
+    Generic TP/BE state (pm) scales the target: TP stage 1 -> half
+    tier, stage 2 -> quarter; a BE-closed zone blocks re-entry until
+    price rises above the zone (a genuinely higher layer).
+    """
+    layer = dict(layer or {})
+    if price <= 0 or equity <= 0 or scale <= 0:
+        return None, layer, "layer inactive (guard/flatten)"
+    current = qty * price
+    cap = equity * LAYER_CAP * scale
+    if price > LAYER_INVALID:
+        layer["over_runs"] = int(layer.get("over_runs", 0) or 0) + 1
+        if layer["over_runs"] >= 2:
+            return 0.0, {"over_runs": layer["over_runs"]}, \
+                "layer invalidated: sustained above 50300, close"
+        return (max(current, -cap) if qty < 0 else 0.0), layer, \
+            "layer above 50300 run 1: hold, no add"
+    layer["over_runs"] = 0
+    if qty < 0:
+        layer["initial_qty"] = max(float(layer.get("initial_qty", 0) or 0),
+                                   abs(qty))
+    if price >= FLIP_REJECT:
+        layer["tp_done"] = False
+    # Partial TP at/below 47,200: half the initial short, held reduced
+    # until price layers back above the rejection level.
+    if layer.get("tp_done") or price <= LAYER_TP:
+        initial = float(layer.get("initial_qty", 0) or 0)
+        if qty < 0 and initial > 0:
+            layer["tp_done"] = True
+            return -0.5 * initial * price, layer, \
+                "layer partial TP 47200: hold reduced half"
+        if price <= LAYER_TP and qty >= 0:
+            return 0.0, layer, "layer at TP area flat: no new short"
+    if price > LAYER_STOP_ADD:
+        return (max(current, -cap) if qty < 0 else 0.0), layer, \
+            "layer above 50000: stop adding, hold"
+    pm = pm or {}
+    if qty == 0 and pm.get("zone_side") == -1 and pm.get("zone_price") \
+            and price <= pm["zone_price"] * (1.0 + ZONE_PCT):
+        return 0.0, layer, "layer BE zone: no re-entry yet"
+    tier = layer_weight(price)
+    if pm.get("side") == -1 and qty < 0:
+        tier *= 0.5 ** int(pm.get("tp_stage", 0) or 0)
+    target = -equity * tier * scale
+    if flow == "absorption":
+        # Pause adding only; never trim an existing short on the pause.
+        held_target = max(current, -cap) if qty < 0 else 0.0
+        return held_target, layer, "layer absorption: adding paused"
+    layer["initial_qty"] = max(float(layer.get("initial_qty", 0) or 0),
+                               abs(target) / price)
+    return target, layer, "layer short %.1f%% tier px %.0f" % (tier * 100, price)
+
+
 def main():
     state = load_state()
     commit8 = os.environ.get("MF_COMMIT8") or state.get("commit8", "")
@@ -493,10 +576,9 @@ def main():
     btc_sig = signal("BTC")
     if btc_sig is not None:
         signals["BTC"] = btc_sig
-    # Generic TP/BE still applies to a flip short (POI invalidated);
-    # it is skipped only while the POI long plan itself governs BTC.
-    btc_poi_governs = btc_sig is not None and btc_sig[0] <= POI_HI and \
-        not (state.get("btc_poi") or {}).get("invalidated")
+    # Layering-short plan governs BTC sizing; generic TP/BE still runs
+    # on the BTC short (its stages scale the layer target down).
+    btc_poi_governs = False
 
     # --- Profit management first: partial TP / BE stop (bot-side) ---
     pm_acted = set()
@@ -548,23 +630,18 @@ def main():
         poi_label = None
         poi_governs = False
         if base == "BTC":
-            flow, flow_detail = "absorption", {}
-            if price <= POI_HI:
-                try:
-                    flow, flow_detail = flow_signature(candle_rows("BTC"))
-                except Exception as exc:
-                    flow, flow_detail = "unknown", {"error": str(exc)[:80]}
-                log("BTC flow %s %s" % (flow, json.dumps(flow_detail)))
-            poi_target, new_poi, poi_label = poi_decision(
-                price, held.get(symbol, 0.0),
-                state.get("btc_poi"), equity, scale, flow, mom)
-            if new_poi:
-                state["btc_poi"] = new_poi
-            else:
-                state.pop("btc_poi", None)
-            log("BTC poi px %.1f stage %s invalidated %s -> %s target %s"
-                % (price, (new_poi or {}).get("stage"),
-                   (new_poi or {}).get("invalidated"), poi_label,
+            flow, flow_detail = "unknown", {}
+            try:
+                flow, flow_detail = flow_signature(candle_rows("BTC"))
+            except Exception as exc:
+                flow_detail = {"error": str(exc)[:80]}
+            log("BTC flow %s %s" % (flow, json.dumps(flow_detail)))
+            poi_target, new_layer, poi_label = layer_decision(
+                price, held.get(symbol, 0.0), state.get("btc_layer"),
+                equity, scale, flow, pm_all.get(symbol))
+            state["btc_layer"] = new_layer
+            log("BTC layer px %.1f -> %s target %s"
+                % (price, poi_label,
                    ("$%.0f" % poi_target) if poi_target is not None else "momentum"))
             if poi_target is not None:
                 target_notional = poi_target
@@ -577,7 +654,7 @@ def main():
         zone_ok = in_zone(price, pm.get("zone_price")) and \
             pm.get("zone_side", 0) * mom > 0
         if pm.get("be_armed") and current_qty != 0 and not zone_ok \
-                and not (poi_governs and not (poi_label or "").startswith("flip")):
+                and not (poi_governs and (poi_label or "").startswith("layer")):
             # BE-armed: rebalance may reduce/flip, never top up.
             if (current_notional > 0 and target_notional > current_notional) or \
                (current_notional < 0 and target_notional < current_notional):
