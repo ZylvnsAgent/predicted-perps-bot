@@ -75,13 +75,25 @@ rewarded):
   (2026-12-23 15:00Z) to swing high 50,681.33 (2026-12-25 10:00Z),
   fib 0.618 = 50,681.33 - 0.618 * 4,608.23 = ~47,833 -- above the
   old 47,200 partial-TP area, so it replaces it: at/below ~47,833
-  the entire BTC short is closed AND the position reverses long
-  (owner order 2026-12-29) -- ~5% of equity, up to the 7.5% cap if
-  flow shows the absorption signature at the fib; the reverse weight
-  is frozen at entry. Generic TP/BE applies to the reverse long
-  (TP stages scale its target down, a BE close ends it). Sustained
-  below 47,200 (2 consecutive runs) invalidates and closes the
-  reverse long. No new layer short until price layers back above
+  the entire BTC short is closed (full TP into the POI approach)
+  and the bot waits flat -- NO blind reverse long (owner outlook
+  2026-12-30 supersedes the 2026-12-29 reverse-at-fib order). The
+  reverse long (~5% of equity, 7.5% cap on an absorption
+  signature, 2.5% half-size cap until FOMC Minutes Thu 2026-12-31
+  02:00 WIB pass, thin year-end volume) opens only after the lower
+  POI 46,100-47,499 is tested AND a reversal pattern confirms on
+  completed Coinbase hourly candles: double bottom (two swing lows
+  within ~0.5% in ~72h separated by a higher swing high, close
+  reclaiming the neckline) or a quasimodo proxy (lower low, higher
+  high, higher low holding at/above the POI bottom, close
+  reclaiming above 47,500) -- a mechanical proxy, not visual chart
+  reading. An hourly CLOSE below 46,100 invalidates the bounce
+  outlook (no reverse until a reclaim above 47,500 with a fresh
+  pattern). The reverse weight is frozen at entry. Generic TP/BE
+  applies to the reverse long (TP stages scale its target down, a
+  BE close ends it). Sustained below 47,200 (2 consecutive runs)
+  invalidates and closes the reverse long. No new layer short
+  until price layers back above
   the 48,588 rejection level, which resets the whole cycle (the
   reverse long flips back into the layering short). Generic TP/BE
   profit management also applies to the short (its
@@ -176,10 +188,24 @@ LAYER_INVALID = 50300.0     # sustained (2 runs) above -> close
 FIB_SWING_LOW = 46073.10
 FIB_SWING_HIGH = 50681.33
 LAYER_TP = FIB_SWING_HIGH - 0.618 * (FIB_SWING_HIGH - FIB_SWING_LOW)  # ~47,833
-# Reverse long at the fib TP (owner order 2026-12-29).
+# Reverse long (owner outlook 2026-12-30, supersedes blind reverse at
+# the fib): full TP of the short at/below fib 0.618 still happens, but
+# the reverse long only opens after the lower POI 46,100-47,499 is
+# tested AND a reversal pattern confirms on completed Coinbase hourly
+# candles (double bottom or quasimodo proxy, see reversal_pattern).
+# An hourly CLOSE below the POI bottom (46,100) invalidates the
+# bounce outlook until price reclaims above 47,500 with a fresh
+# pattern. Thin year-end volume + FOMC Minutes Thu 2026-12-31 02:00
+# WIB (2026-12-30T19:00Z): reverse long capped at half size (2.5%)
+# until after that timestamp.
 REV_WEIGHT = 0.05           # reverse long target, fraction of equity
 REV_WEIGHT_ABSORPTION = MAX_WEIGHT  # 7.5% cap on absorption signature
+REV_WEIGHT_FOMC = 0.025     # half-size cap until FOMC Minutes pass
 REV_INVALID = FLIP_TP       # sustained (2 runs) below 47,200 closes it
+POI2_LO = 46100.0           # lower POI bottom (461xx)
+POI2_HI = 47499.0           # lower POI top (474xx)
+POI2_RECLAIM = 47500.0      # reclaim level above the POI
+FOMC_MINUTES_TS = 1798657200  # 2026-12-30T19:00Z = Thu 02:00 WIB
 
 
 def log(msg):
@@ -224,7 +250,7 @@ def candle_rows(base):
     """Hourly [time, low, high, open, close, volume] rows, oldest first,
     from Coinbase public API (the venue sends no market data)."""
     end = int(time.time())
-    start = end - 50 * 3600
+    start = end - 80 * 3600  # 72h+ for the POI reversal-pattern scan
     url = ("https://api.exchange.coinbase.com/products/%s-USD/candles"
            "?granularity=3600&start=%d&end=%d" % (base, start, end))
     req = urllib.request.Request(url, headers={"User-Agent": "momentum-zylvns/1.0"})
@@ -276,6 +302,110 @@ def flow_signature(rows):
     if weak_grind or still_falling:
         return "exhaustion", detail
     return "neutral", detail
+
+
+def _swings(cs, kind):
+    """Swing low/high indices: extreme within +/-2 candles."""
+    out = []
+    for i in range(len(cs)):
+        lo, hi = max(0, i - 2), min(len(cs), i + 3)
+        if kind == "low" and cs[i]["low"] == min(c["low"] for c in cs[lo:hi]):
+            out.append(i)
+        if kind == "high" and cs[i]["high"] == max(c["high"] for c in cs[lo:hi]):
+            out.append(i)
+    return out
+
+
+def reversal_pattern(cs, since_t=0):
+    """Reversal-pattern proxy on completed hourly candles (dicts with
+    t/low/high/open/close), last ~72h. Honest limitation: this is a
+    mechanical proxy for chart patterns, not visual chart reading --
+    swing points are +/-2-candle extremes and confirmation is a
+    completed hourly close, checked bot-side every ~2h run.
+
+    Double bottom: two swing lows within 0.5% of each other, both
+    testing the POI (low <= 47,499), separated by >=6h with an
+    intervening swing high (neckline) >=0.8% above the lows, and the
+    last completed close reclaiming above the neckline.
+    Quasimodo proxy: swing low, swing high, LOWER low testing the
+    POI, HIGHER high, then a HIGHER low holding at/above the POI
+    bottom, with the last completed close reclaiming above 47,500.
+    since_t: only patterns whose confirming structure starts after
+    this timestamp count (fresh pattern after an invalidation).
+    Returns (label or None, detail dict)."""
+    cs = [c for c in cs if c["t"] + 3600 <= time.time()][-72:]
+    if len(cs) < 12:
+        return None, {"reason": "not enough completed candles"}
+    close = cs[-1]["close"]
+    lows = _swings(cs, "low")
+    highs = _swings(cs, "high")
+    # Double bottom
+    for a in range(len(lows)):
+        for b in range(a + 1, len(lows)):
+            i, j = lows[a], lows[b]
+            if cs[i]["t"] <= since_t or j - i < 6:
+                continue
+            l1, l2 = cs[i]["low"], cs[j]["low"]
+            if l1 > POI2_HI or l2 > POI2_HI:
+                continue  # POI never tested
+            if abs(l2 / l1 - 1.0) > 0.005:
+                continue
+            neck = max(cs[k]["high"] for k in range(i, j + 1))
+            if neck < max(l1, l2) * 1.008:
+                continue
+            if close > neck:
+                return "double_bottom", {"lows": [l1, l2],
+                                          "neckline": neck,
+                                          "close": close}
+    # Quasimodo proxy: L1 -> H1 -> lower L2 (POI) -> higher H2 ->
+    # higher L3 holding >= POI bottom -> close reclaims 47,500.
+    if close > POI2_RECLAIM:
+        for i1 in lows:
+            if cs[i1]["t"] <= since_t:
+                continue
+            for h1 in highs:
+                if h1 <= i1:
+                    continue
+                for i2 in lows:
+                    if i2 <= h1 or cs[i2]["low"] >= cs[i1]["low"]:
+                        continue
+                    if cs[i2]["low"] > POI2_HI:
+                        continue  # POI never tested
+                    for h2 in highs:
+                        if h2 <= i2 or cs[h2]["high"] <= cs[h1]["high"]:
+                            continue
+                        for i3 in lows:
+                            if i3 <= h2:
+                                continue
+                            l3 = cs[i3]["low"]
+                            if l3 > cs[i2]["low"] * 1.002 \
+                                    and l3 >= POI2_LO:
+                                return "quasimodo", {
+                                    "lows": [cs[i1]["low"],
+                                             cs[i2]["low"], l3],
+                                    "highs": [cs[h1]["high"],
+                                              cs[h2]["high"]],
+                                    "close": close}
+    return None, {"close": close,
+                  "poi_tested": min(c["low"] for c in cs) <= POI2_HI}
+
+
+def poi_gate(rows, layer):
+    """Gate dict for layer_decision from hourly OHLCV rows + state."""
+    cs = [{"t": r[0], "low": r[1], "high": r[2], "open": r[3],
+           "close": r[4]} for r in (rows or [])]
+    done = [c for c in cs if c["t"] + 3600 <= time.time()]
+    last_close = done[-1]["close"] if done else None
+    invalid_close = bool(done) and last_close < POI2_LO
+    since = 0
+    if (layer or {}).get("poi_invalid"):
+        since = float((layer or {}).get("poi_invalid_since", 0) or 0)
+    pattern, detail = reversal_pattern(cs, since_t=since)
+    return {"pattern": pattern, "pattern_detail": detail,
+            "invalid_close": invalid_close,
+            "invalid_since": done[-1]["t"] if invalid_close else None,
+            "last_close": last_close,
+            "fomc_cap": time.time() < FOMC_MINUTES_TS}
 
 
 def signal(base):
@@ -482,7 +612,7 @@ def layer_weight(price):
 
 
 def layer_decision(price, qty, layer, equity, scale, flow="neutral",
-                   pm=None):
+                   pm=None, gate=None):
     """Pure BTC layering-short decision (supersedes POI/flip for BTC).
 
     Returns (target_notional or None, new_layer, label). None = overlay
@@ -508,6 +638,8 @@ def layer_decision(price, qty, layer, equity, scale, flow="neutral",
         layer["rev_done"] = False
         layer["rev_weight"] = 0.0
         layer["rev_under_runs"] = 0
+        layer["poi_invalid"] = False
+        layer["poi_invalid_since"] = 0
         layer["initial_qty"] = abs(qty) if qty < 0 else 0.0
     if price > LAYER_INVALID and not layer.get("rev_long"):
         layer["over_runs"] = int(layer.get("over_runs", 0) or 0) + 1
@@ -520,26 +652,61 @@ def layer_decision(price, qty, layer, equity, scale, flow="neutral",
     if qty < 0:
         layer["initial_qty"] = max(float(layer.get("initial_qty", 0) or 0),
                                    abs(qty))
-    # Full TP at/below fib 0.618 (~47,833) reverses long: close the
-    # entire short and open ~5% long (7.5% cap on absorption), one
-    # net order via the caller's delta. The reverse weight freezes
-    # at entry; generic TP stages scale the target down; a BE close
-    # (flat while rev_long) or sustained below 47,200 ends it, and
-    # no re-short until the cycle reset at/above FLIP_REJECT.
-    if layer.get("tp_done") or price <= LAYER_TP:
+    # Full TP at/below fib 0.618 (~47,833): close the entire short
+    # into the POI approach, then WAIT flat -- no blind reverse long
+    # (owner outlook 2026-12-30). The reverse long (~5%, 7.5% cap on
+    # absorption, 2.5% cap until FOMC Minutes pass) opens only when
+    # the gate confirms a reversal pattern after a POI 46,100-47,499
+    # test. A completed hourly close below 46,100 invalidates the
+    # bounce outlook: no reverse until a reclaim above 47,500 with a
+    # fresh pattern. A pattern confirming between runs (price already
+    # bounced above the fib) also enters here, since the POI test
+    # means price already traded through the TP. The reverse weight
+    # freezes at entry; generic TP stages scale the target down; a
+    # BE close (flat while rev_long), an hourly close below the POI,
+    # or sustained below 47,200 ends it, and no re-short until the
+    # cycle reset at/above FLIP_REJECT.
+    gate = gate or {}
+    if layer.get("tp_done") or price <= LAYER_TP or gate.get("pattern"):
         layer["tp_done"] = True
         if layer.get("rev_done"):
             return 0.0, layer, \
                 "layer reverse long done: flat, no re-short"
+        if gate.get("invalid_close"):
+            layer["poi_invalid"] = True
+            layer["poi_invalid_since"] = gate.get("invalid_since") or 0
+            if layer.get("rev_long"):
+                layer["rev_long"] = False
+                layer["rev_done"] = True
+                return 0.0, layer, \
+                    "layer reverse invalidated: 1H close below POI " \
+                    "46100, close long"
         if not layer.get("rev_long"):
+            pattern = gate.get("pattern")
+            if layer.get("poi_invalid") and not (
+                    pattern and (gate.get("last_close") or 0)
+                    > POI2_RECLAIM):
+                return 0.0, layer, \
+                    "layer FULL TP fib0.618: flat, POI outlook " \
+                    "invalid (1H close <46100), wait reclaim >47500 " \
+                    "+ fresh pattern"
+            if not pattern:
+                return 0.0, layer, \
+                    "layer FULL TP fib0.618: flat, wait POI " \
+                    "46100-47499 test + reversal pattern"
+            layer["poi_invalid"] = False
+            layer["poi_invalid_since"] = 0
             layer["rev_long"] = True
-            layer["rev_weight"] = REV_WEIGHT_ABSORPTION \
+            w = REV_WEIGHT_ABSORPTION \
                 if flow == "absorption" else REV_WEIGHT
+            if gate.get("fomc_cap"):
+                w = min(w, REV_WEIGHT_FOMC)
+            layer["rev_weight"] = w
             layer["rev_under_runs"] = 0
-            return equity * layer["rev_weight"] * scale, layer, \
-                "layer FULL TP fib0.618 %.0f: close short, REVERSE " \
-                "long %.1f%% (%s)" % (LAYER_TP,
-                                      layer["rev_weight"] * 100, flow)
+            return equity * w * scale, layer, \
+                "layer REVERSE long %.1f%% (%s confirmed, %s%s)" % (
+                    w * 100, pattern, flow,
+                    ", FOMC half-size" if gate.get("fomc_cap") else "")
         if qty <= 0:
             # BE stop (or external close) ended the reverse long.
             layer["rev_long"] = False
@@ -696,14 +863,23 @@ def main():
         poi_governs = False
         if base == "BTC":
             flow, flow_detail = "unknown", {}
+            gate = {}
             try:
-                flow, flow_detail = flow_signature(candle_rows("BTC"))
+                rows = candle_rows("BTC")
+                flow, flow_detail = flow_signature(rows)
+                gate = poi_gate(rows, state.get("btc_layer"))
             except Exception as exc:
                 flow_detail = {"error": str(exc)[:80]}
             log("BTC flow %s %s" % (flow, json.dumps(flow_detail)))
+            log("BTC poi gate pattern %s invalid_close %s last_close "
+                "%s fomc_cap %s %s" % (
+                    gate.get("pattern"), gate.get("invalid_close"),
+                    gate.get("last_close"), gate.get("fomc_cap"),
+                    json.dumps(gate.get("pattern_detail", {}),
+                               default=str)))
             poi_target, new_layer, poi_label = layer_decision(
                 price, held.get(symbol, 0.0), state.get("btc_layer"),
-                equity, scale, flow, pm_all.get(symbol))
+                equity, scale, flow, pm_all.get(symbol), gate)
             state["btc_layer"] = new_layer
             log("BTC layer px %.1f -> %s target %s"
                 % (price, poi_label,

@@ -35,12 +35,22 @@ positions, built to beat cash on a downside-heavy risk-adjusted score
   the entry price becomes a re-entry zone (±0.5%): price back in the
   zone with momentum agreeing allows re-entry/top-up, otherwise a
   BE-armed position is never topped up by rebalance.
-- **BTC POI overlay:** upper POI zone 48,175–48,669 (Cryptocium chart).
-  BTC entering the zone takes profit on shorts in layers (50% at the
-  top, the rest by mid-zone), then layers longs across the zone
-  (2.5% → 5% → 7.5% of equity). Stages are monotonic in-zone, one net
-  BTC order per run; a break below 48,175 with a 0.3% buffer closes
-  longs and blocks new longs until the zone top is reclaimed.
+- **BTC overlay:** layering short toward 50k (5% below 48,588, then
+  7.5% / 10% / 12.5% cap at 49,700–50,000; stop adding above 50k,
+  sustained above 50,300 closes; absorption flow pauses adds). Full
+  TP of the short at the fib 0.618 level ~47,833 into the lower POI
+  approach, then flat — no blind reverse long. The reverse long
+  (~5%, 7.5% on absorption, 2.5% half-size cap until FOMC Minutes
+  Thu 2026-12-31 02:00 WIB pass) opens only after the POI
+  46,100–47,499 is tested AND a reversal pattern confirms on
+  completed Coinbase hourly candles (double bottom: two swing lows
+  within ~0.5% in ~72h, close reclaiming the neckline; or a
+  quasimodo proxy: lower low, higher high, higher low holding
+  at/above the POI bottom, close reclaiming above 47,500 — a
+  mechanical proxy, not visual chart reading). An hourly close
+  below 46,100 invalidates the bounce outlook until a reclaim above
+  47,500 with a fresh pattern. Reverse-long TP/BE and the ≥48,588
+  cycle reset back into the layering short are unchanged.
 - **Drawdown guard:** equity below $98,000 halves targets; below $96,000 or
   4% under the recorded peak flattens the book. The book is also
   flattened after 2027-01-02T22:30Z to lock in the window result.
