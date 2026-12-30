@@ -136,11 +136,36 @@ rewarded):
   equity, closed at the range midpoint, invalidated by a completed
   hourly close outside the stored range. Mid-range = stay flat.
   BTC is unchanged: layering short is already fade-high and the POI
-  reverse long is fade-low with pattern confirmation. In expansion
-  (not compression) momentum behavior resumes unchanged. Regime,
+  reverse long is fade-low with pattern confirmation. Regime,
   ATR ratio and bandwidth percentile are logged every run; if the
   candle read fails the regime is unknown and momentum behavior is
   kept (fail-open, logged).
+- Regime-shift state machine (owner education 2026-12-30,
+  Cryptocium "Volatility Expansion" playbook): fading a real
+  expansion is the fastest way to blow the account, but a fakeout
+  must not flip the playbook. Compression bounds (48h high/low at
+  detection, frozen, refreshed after >48h inside) are stored in
+  state. Expansion confirms only when THREE things align on a
+  completed hourly candle: ATR and bandwidth both rising vs 6h
+  ago and exited their squeeze thresholds, candle BODY close
+  decisively outside the stored range (0.1% buffer; wick pokes
+  never count), and spot volume >= 1.5x its ~14d median
+  (Coinbase hourly is the spot proxy; the venue sends no volume).
+  Fakeout (wick only, or close outside without volume /
+  ATR-bandwidth confirmation) stays in compression. On confirmed
+  expansion mean-reversion dies immediately (alt fades closed, no
+  new fades) but momentum entries wait for a shallow retest of
+  the broken boundary (back within 0.5%, hourly close holding in
+  the expansion direction) or trend continuation >=12h later --
+  never chase the first candle; no retest = stay flat. A close
+  back inside the level before any retest is a failed breakout,
+  back to compression. While expansion is healthy, momentum
+  follows the trend and never opens/flips against the expansion
+  direction; re-compression (ATR ratio < 0.80 and bandwidth
+  < 20th percentile, hysteresis) restores compression rules. In
+  confirmed upside expansion the BTC layering short never adds
+  (hold/TP only); downside expansion leaves the POI pattern gate
+  unchanged. State + three confirmation readings logged per run.
 - Drawdown guard: equity below $98,000 halves all targets; below $96,000, or
   4% below the recorded peak, targets go to zero (flatten). Near the end
   of the scoring window (after 2027-01-02T22:30Z) the book is flattened to
@@ -242,6 +267,44 @@ FADE_RANGE_HOURS = 72       # alt fade range lookback (hourly candles)
 FADE_EXTREME = 0.10         # fade only in top/bottom 10% of range
 FADE_WEIGHT = 0.028         # fade size = floor tier, never cap
 FADE_MIN_WIDTH = 0.015      # range narrower than 1.5%: no fade
+# Regime-shift state machine (owner education 2026-12-30, Cryptocium
+# "Volatility Expansion" playbook): fading a real expansion is the
+# fastest way to blow the account, but a fakeout must not flip the
+# playbook either. Expansion is confirmed only when THREE things
+# align on a completed hourly candle: (1) ATR and Bollinger
+# Bandwidth both rising vs 6h ago AND exited their squeeze
+# thresholds (ATR ratio >= 0.85, bandwidth >= 25th percentile),
+# (2) candle BODY close decisively outside the stored compression
+# range (beyond the bound by a 0.1% buffer; a wick poke never
+# counts), (3) elevated spot volume (Coinbase hourly volume
+# >= 1.5x its ~14d median; calibrated 2026-12-30, 1.5x is about
+# the 72nd percentile of hourly volume -- elevated, and only
+# meaningful combined with the other two). Compression bounds are
+# the 48h high/low when compression is detected (72h still held
+# the pre-compression 50,352 spike on 2026-12-30, so 48h is the
+# actual box), frozen while compressed, refreshed if compression
+# persists >48h with price still inside. On confirmed expansion
+# mean-reversion dies immediately (alt fades closed, no new fades)
+# but momentum entries wait for a shallow retest of the broken
+# boundary (price back within 0.5% of the level, hourly close
+# holding in the expansion direction) -- never chase the first
+# candle; trend continuation is allowed only >=12h after
+# confirmation on a >=1% beyond-level close with elevated volume
+# and still-rising ATR/bandwidth. A close back inside the broken
+# level before any retest = failed breakout, back to compression.
+# Re-entry to compression needs ATR ratio < 0.80 AND bandwidth
+# < 20th percentile (hysteresis, so the state does not flip-flop
+# on the squeeze thresholds). In confirmed upside expansion the
+# BTC layering short never adds (fading expansion ban): existing
+# short held/TP only. Downside expansion: POI long still needs
+# its reversal pattern, unchanged.
+REGIME_RANGE_HOURS = 48
+EXPANSION_VOL_RATIO = 1.5
+EXPANSION_CLOSE_BUFFER = 0.001
+RETEST_ZONE = 0.005
+CONTINUATION_AFTER_H = 12
+REGIME_REENTER_ATR = 0.80
+REGIME_REENTER_BBW = 20.0
 
 
 def log(msg):
@@ -459,18 +522,9 @@ def _median(xs):
     return ys[n // 2] if n % 2 else 0.5 * (ys[n // 2 - 1] + ys[n // 2])
 
 
-def regime_decision(rows):
-    """Volatility regime from hourly OHLCV rows (oldest first).
-
-    COMPRESSION when ATR(14) < 0.85x its ~14d median AND Bollinger
-    Bandwidth (20,2) below the 25th percentile of ~14d -- price in a
-    narrow box, ATR flat/low, bandwidth squeezed. Anything else is
-    EXPANSION (momentum behavior). Completed candles only. Returns a
-    dict with label + readings; label "unknown" on short data.
-    """
-    done = [r for r in (rows or []) if r[0] + 3600 <= time.time()]
-    if len(done) < 60:
-        return {"label": "unknown", "atr_ratio": None, "bbw_pct": None}
+def _regime_series(done):
+    """ATR(14) and Bollinger Bandwidth (20,2) series over completed
+    hourly rows. atrs[j] ends at done[j+14], bbws[j] at done[j+19]."""
     trs = []
     for i in range(1, len(done)):
         h, l, pc = done[i][2], done[i][1], done[i - 1][4]
@@ -483,19 +537,205 @@ def regime_decision(rows):
         mean = sum(w) / 20.0
         sd = math.sqrt(sum((x - mean) ** 2 for x in w) / 20.0)
         bbws.append(4.0 * sd / mean if mean > 0 else 0.0)
-    atr_now, bbw_now = atrs[-1], bbws[-1]
-    atr_med = _median(atrs[-336:]) or atr_now or 1.0
-    bbw_hist = bbws[-336:]
+    return atrs, bbws
+
+
+def _readings_at(done, atrs, bbws, idx):
+    """Regime readings at completed candle done[idx], or None."""
+    ai, bi = idx - 14, idx - 19
+    if ai < 6 or bi < 6 or ai >= len(atrs) or bi >= len(bbws):
+        return None
+    atr_now, bbw_now = atrs[ai], bbws[bi]
+    atr_med = _median(atrs[max(0, ai - 335):ai + 1]) or atr_now or 1.0
+    bbw_hist = bbws[max(0, bi - 335):bi + 1]
     bbw_pct = 100.0 * sum(1 for x in bbw_hist if x <= bbw_now) \
         / len(bbw_hist)
-    atr_ratio = atr_now / atr_med if atr_med > 0 else 1.0
-    label = "compression" if (atr_ratio < REGIME_ATR_RATIO_MAX
-                              and bbw_pct < REGIME_BBW_PCT_MAX) \
-        else "expansion"
-    return {"label": label, "atr": round(atr_now, 1),
-            "atr_median": round(atr_med, 1),
-            "atr_ratio": round(atr_ratio, 3),
-            "bbw": round(bbw_now, 4), "bbw_pct": round(bbw_pct, 1)}
+    vols = [r[5] for r in done[max(0, idx - 335):idx + 1]]
+    vol_med = _median(vols) or 1.0
+    return {"atr": round(atr_now, 1), "atr_median": round(atr_med, 1),
+            "atr_ratio": round(atr_now / atr_med, 3) if atr_med else 1.0,
+            "bbw": round(bbw_now, 4), "bbw_pct": round(bbw_pct, 1),
+            "atr_rising": atr_now > atrs[ai - 6],
+            "bbw_rising": bbw_now > bbws[bi - 6],
+            "vol_ratio": round(done[idx][5] / vol_med, 2),
+            "last_close": done[idx][4]}
+
+
+def regime_decision(rows):
+    """Raw volatility readings from hourly OHLCV rows (oldest first).
+
+    COMPRESSION readings when ATR(14) < 0.85x its ~14d median AND
+    Bollinger Bandwidth (20,2) below the 25th percentile of ~14d.
+    This is only the readings layer; regime_state_machine decides
+    the traded state (a readings flip alone never switches the
+    playbook -- that takes the three aligned confirmations).
+    Completed candles only; label "unknown" on short data.
+    """
+    done = [r for r in (rows or []) if r[0] + 3600 <= time.time()]
+    if len(done) < 60:
+        return {"label": "unknown", "atr_ratio": None, "bbw_pct": None}
+    atrs, bbws = _regime_series(done)
+    r = _readings_at(done, atrs, bbws, len(done) - 1)
+    if r is None:
+        return {"label": "unknown", "atr_ratio": None, "bbw_pct": None}
+    r["label"] = "compression" if (
+        r["atr_ratio"] < REGIME_ATR_RATIO_MAX
+        and r["bbw_pct"] < REGIME_BBW_PCT_MAX) else "expansion"
+    return r
+
+
+def _expansion_progress(done, atrs, bbws, st):
+    """After a confirmed expansion: "failed" (hourly close back
+    inside the broken level), "retest" (shallow retest holds),
+    "continuation" (>=12h, >=1% beyond level, elevated volume,
+    ATR/bandwidth still rising), or None (still waiting)."""
+    d, level = st.get("direction", 0), st.get("broken_level", 0)
+    if not d or not level:
+        return None
+    for idx, r in enumerate(done):
+        if r[0] <= st.get("confirm_t", 0):
+            continue
+        close = r[4]
+        if (d > 0 and close < level * (1 - EXPANSION_CLOSE_BUFFER)) or \
+                (d < 0 and close > level * (1 + EXPANSION_CLOSE_BUFFER)):
+            return "failed"
+        if d > 0 and r[1] <= level * (1 + RETEST_ZONE) \
+                and close > level and close > r[3]:
+            return "retest"
+        if d < 0 and r[2] >= level * (1 - RETEST_ZONE) \
+                and close < level and close < r[3]:
+            return "retest"
+        if r[0] - st.get("confirm_t", 0) >= CONTINUATION_AFTER_H * 3600 \
+                and ((d > 0 and close >= level * 1.01)
+                     or (d < 0 and close <= level * 0.99)):
+            rd = _readings_at(done, atrs, bbws, idx)
+            if rd and rd["vol_ratio"] >= EXPANSION_VOL_RATIO \
+                    and rd["atr_rising"] and rd["bbw_rising"]:
+                return "continuation"
+    return None
+
+
+def regime_state_machine(rows, prev):
+    """Traded regime state: compression -> expansion_wait (three
+    confirmations aligned, mean-reversion dead, waiting for the
+    shallow retest -- no chasing) -> expansion (retest or trend
+    continuation confirmed, momentum on) -> compression again when
+    ATR/bandwidth re-squeeze (hysteresis thresholds). A fakeout
+    (wick only, or close outside without volume / ATR-bandwidth
+    confirmation) never leaves compression. Returns
+    (regime_dict, new_state); regime_dict label is the state,
+    with readings + the three confirmation readings for logging.
+    """
+    st = dict(prev or {})
+    done = [r for r in (rows or []) if r[0] + 3600 <= time.time()]
+    if len(done) < 60:
+        label = st.get("mode") or "unknown"
+        return {"label": label, "atr_ratio": None, "bbw_pct": None,
+                "direction": st.get("direction"),
+                "confirmations": {}}, st
+    atrs, bbws = _regime_series(done)
+    rd = _readings_at(done, atrs, bbws, len(done) - 1)
+    readings_label = "compression" if (
+        rd["atr_ratio"] < REGIME_ATR_RATIO_MAX
+        and rd["bbw_pct"] < REGIME_BBW_PCT_MAX) else "expansion"
+    mode = st.get("mode")
+    if mode not in ("compression", "expansion_wait", "expansion"):
+        mode = readings_label
+        st = {"mode": mode}
+    last = done[-1]
+
+    def fresh_bounds():
+        win = done[-REGIME_RANGE_HOURS:]
+        return max(r[2] for r in win), min(r[1] for r in win)
+
+    confirmations = {
+        "atr_bbw_rising_exit": bool(
+            rd["atr_rising"] and rd["bbw_rising"]
+            and rd["atr_ratio"] >= REGIME_ATR_RATIO_MAX
+            and rd["bbw_pct"] >= REGIME_BBW_PCT_MAX),
+        "close_outside": 0,
+        "volume_elevated": rd["vol_ratio"] >= EXPANSION_VOL_RATIO,
+        "vol_ratio": rd["vol_ratio"]}
+    if st.get("range_hi") and st.get("range_lo"):
+        if last[4] > st["range_hi"] * (1 + EXPANSION_CLOSE_BUFFER):
+            confirmations["close_outside"] = 1
+        elif last[4] < st["range_lo"] * (1 - EXPANSION_CLOSE_BUFFER):
+            confirmations["close_outside"] = -1
+
+    if mode == "compression":
+        if not st.get("range_hi") or not st.get("range_lo"):
+            st["range_hi"], st["range_lo"] = fresh_bounds()
+            st["bounds_t"] = last[0]
+        elif last[0] - st.get("bounds_t", 0) > REGIME_RANGE_HOURS * 3600 \
+                and st["range_lo"] <= last[4] <= st["range_hi"]:
+            # Compression outlived its box: the box is wherever
+            # price has actually been oscillating since.
+            st["range_hi"], st["range_lo"] = fresh_bounds()
+            st["bounds_t"] = last[0]
+        hi, lo = st["range_hi"], st["range_lo"]
+        confirmed = None
+        for idx in range(max(0, len(done) - 6), len(done)):
+            r = done[idx]
+            if r[4] > hi * (1 + EXPANSION_CLOSE_BUFFER):
+                direction, level = 1, hi
+            elif r[4] < lo * (1 - EXPANSION_CLOSE_BUFFER):
+                direction, level = -1, lo
+            else:
+                continue  # wick poke / inside: never counts
+            cr = _readings_at(done, atrs, bbws, idx)
+            if cr and cr["atr_rising"] and cr["bbw_rising"] \
+                    and cr["atr_ratio"] >= REGIME_ATR_RATIO_MAX \
+                    and cr["bbw_pct"] >= REGIME_BBW_PCT_MAX \
+                    and cr["vol_ratio"] >= EXPANSION_VOL_RATIO:
+                confirmed = (direction, level, r[0])
+                confirmations = {
+                    "atr_bbw_rising_exit": True,
+                    "close_outside": direction,
+                    "volume_elevated": True,
+                    "vol_ratio": cr["vol_ratio"]}
+                break
+        if confirmed:
+            st.update(mode="expansion_wait", direction=confirmed[0],
+                      broken_level=confirmed[1],
+                      confirm_t=confirmed[2])
+            mode = "expansion_wait"
+        else:
+            st["mode"] = "compression"
+            st.pop("direction", None)
+    if mode in ("expansion_wait", "expansion"):
+        if rd["atr_ratio"] < REGIME_REENTER_ATR \
+                and rd["bbw_pct"] < REGIME_REENTER_BBW:
+            hi, lo = fresh_bounds()
+            st = {"mode": "compression", "range_hi": hi,
+                  "range_lo": lo, "bounds_t": last[0]}
+            mode = "compression"
+        elif mode == "expansion_wait":
+            prog = _expansion_progress(done, atrs, bbws, st)
+            if prog == "failed":
+                st = {"mode": "compression",
+                      "range_hi": st.get("range_hi"),
+                      "range_lo": st.get("range_lo"),
+                      "bounds_t": last[0]}
+                mode = "compression"
+            elif prog in ("retest", "continuation"):
+                st["mode"] = "expansion"
+                st["entry"] = prog
+                mode = "expansion"
+        elif st.get("direction") and st.get("broken_level"):
+            # Expansion healthy but price back inside the level:
+            # direction is stale, momentum unrestricted until the
+            # next compression.
+            lvl = st["broken_level"]
+            if (st["direction"] > 0 and last[4] < lvl) or \
+                    (st["direction"] < 0 and last[4] > lvl):
+                st["direction"] = None
+    out = dict(rd)
+    out.update(label=mode, direction=st.get("direction"),
+               broken_level=st.get("broken_level"),
+               range_hi=st.get("range_hi"),
+               range_lo=st.get("range_lo"),
+               confirmations=confirmations)
+    return out, st
 
 
 def range_stats(rows, hours=FADE_RANGE_HOURS):
@@ -561,14 +801,53 @@ def compression_target(price, held_notional, momentum_target, fade,
     return 0.0, None, "compression: stay flat mid-range (pos %.2f)" % pos
 
 
-def alt_target(regime_label, price, held_notional, momentum_target,
+def alt_target(regime, price, held_notional, momentum_target,
                fade, stats, equity, scale):
-    """Alt target by regime: compression filters momentum through
-    compression_target; expansion/unknown keep momentum unchanged."""
-    if regime_label == "compression" and scale > 0:
+    """Alt target by regime state. Compression: mean-reversion
+    only (compression_target). Expansion_wait (three confirmations
+    aligned, retest pending): mean-reversion is DEAD -- fade
+    positions are closed, no new fades, and momentum entries/flips
+    wait for the shallow retest (never chase the first candle);
+    legacy positions hold/trim only, flat stays flat. Expansion
+    (retest/continuation confirmed): momentum on, but never a new
+    entry/flip against the expansion direction (fading expansion
+    ban); fade positions are closed. Unknown: momentum unchanged
+    (fail-open). regime may be a label string (legacy) or the
+    regime_state_machine dict."""
+    if isinstance(regime, dict):
+        label, direction = regime.get("label"), regime.get("direction")
+    else:
+        label, direction = regime, None
+    if label == "compression" and scale > 0:
         return compression_target(price, held_notional,
                                   momentum_target, fade, stats,
                                   equity, scale)
+    if label in ("expansion_wait", "expansion") and scale > 0:
+        if fade and held_notional != 0:
+            return 0.0, None, \
+                "expansion confirmed: kill fade (mean-reversion off)"
+        if label == "expansion_wait":
+            if held_notional != 0:
+                if momentum_target != 0 and \
+                        (momentum_target > 0) == (held_notional > 0) \
+                        and abs(momentum_target) < abs(held_notional):
+                    return momentum_target, None, \
+                        "expansion_wait: trim only, retest pending"
+                return held_notional, None, \
+                    "expansion_wait: hold, no chase before retest"
+            return 0.0, None, \
+                "expansion_wait: flat, wait shallow retest"
+        if direction and momentum_target != 0 and \
+                (momentum_target > 0) != (direction > 0):
+            if held_notional == 0:
+                return 0.0, None, \
+                    "expansion: no entry against expansion direction"
+            if (held_notional > 0) == (momentum_target > 0) and \
+                    abs(momentum_target) < abs(held_notional):
+                return momentum_target, None, \
+                    "expansion: trim against-direction position"
+            return held_notional, None, \
+                "expansion: no flip against expansion direction"
     if held_notional == 0 or (fade and (held_notional > 0)
                               != (fade.get("side", 0) > 0)):
         fade = None
@@ -897,6 +1176,13 @@ def layer_decision(price, qty, layer, equity, scale, flow="neutral",
             tier *= 0.5 ** int(pm.get("tp_stage", 0) or 0)
         return equity * tier * scale, layer, \
             "layer reverse long hold %.1f%%" % (tier * 100)
+    if gate.get("expansion_up"):
+        # Confirmed upside volatility expansion: never add layer
+        # shorts against it (fading expansion ban). Existing short
+        # is held / TP-managed only until price is back in the
+        # range or the >50,300 invalidation above fires.
+        return (max(current, -cap) if qty < 0 else 0.0), layer, \
+            "layer expansion up: no add against expansion, hold/TP"
     if price > LAYER_STOP_ADD:
         return (max(current, -cap) if qty < 0 else 0.0), layer, \
             "layer above 50000: stop adding, hold"
@@ -977,13 +1263,19 @@ def main():
     regime = {"label": "unknown", "atr_ratio": None, "bbw_pct": None}
     try:
         rows_by_base["BTC"] = candle_rows("BTC")
-        regime = regime_decision(rows_by_base["BTC"])
+        regime, regime_state = regime_state_machine(
+            rows_by_base["BTC"], state.get("regime_state"))
+        state["regime_state"] = regime_state
     except Exception as exc:
         log("regime read fail %s (fail-open: momentum kept)" % exc)
-    log("regime %s atr_ratio %s bbw_pct %s atr %s atr_median %s bbw %s"
-        % (regime["label"], regime.get("atr_ratio"),
+    log("regime %s direction %s range %s-%s broken %s atr_ratio %s "
+        "bbw_pct %s atr %s atr_median %s bbw %s confirmations %s"
+        % (regime["label"], regime.get("direction"),
+           regime.get("range_lo"), regime.get("range_hi"),
+           regime.get("broken_level"), regime.get("atr_ratio"),
            regime.get("bbw_pct"), regime.get("atr"),
-           regime.get("atr_median"), regime.get("bbw")))
+           regime.get("atr_median"), regime.get("bbw"),
+           json.dumps(regime.get("confirmations", {}))))
     state["regime"] = regime
     fade_all = state.setdefault("fade", {})
     btc_sig = signal("BTC", rows_by_base.get("BTC"))
@@ -1052,7 +1344,7 @@ def main():
             # extremes or stay flat. BTC overlay is already
             # mean-reversion (fade-high layer / fade-low POI).
             target_notional, new_fade, regime_label = alt_target(
-                regime["label"], price,
+                regime, price,
                 held.get(symbol, 0.0) * price, target_notional,
                 fade_all.get(symbol),
                 range_stats(rows_by_base.get(base)), equity, scale)
@@ -1071,6 +1363,9 @@ def main():
                 rows = rows_by_base.get("BTC") or candle_rows("BTC")
                 flow, flow_detail = flow_signature(rows)
                 gate = poi_gate(rows, state.get("btc_layer"))
+                gate["expansion_up"] = regime["label"] in (
+                    "expansion_wait", "expansion") \
+                    and regime.get("direction") == 1
             except Exception as exc:
                 flow_detail = {"error": str(exc)[:80]}
             log("BTC flow %s %s" % (flow, json.dumps(flow_detail)))
@@ -1097,7 +1392,8 @@ def main():
         pm = pm_all.get(symbol) or {}
         zone_ok = in_zone(price, pm.get("zone_price")) and \
             pm.get("zone_side", 0) * mom > 0 and \
-            not (base != "BTC" and regime["label"] == "compression")
+            not (base != "BTC" and regime["label"] in
+                 ("compression", "expansion_wait"))
         if pm.get("be_armed") and current_qty != 0 and not zone_ok \
                 and not (poi_governs and (poi_label or "").startswith("layer")):
             # BE-armed: rebalance may reduce/flip, never top up.

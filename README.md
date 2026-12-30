@@ -64,8 +64,28 @@ positions, built to beat cash on a downside-heavy risk-adjusted score
   range-extreme fades from flat (own 72h range top/bottom 10%,
   floor 2.8% equity, midpoint target, hourly close outside the
   range invalidates) or stay flat mid-range. The BTC layer/POI plan
-  is already mean-reversion and is kept as is. Expansion resumes
-  momentum unchanged; regime readings are logged every run.
+  is already mean-reversion and is kept as is. Regime readings
+  are logged every run.
+- **Regime-shift state machine:** fading a real volatility
+  expansion is the fastest way to blow the account, but a fakeout
+  must not flip the playbook. Compression bounds (48h high/low,
+  frozen in state) break only on three aligned confirmations on a
+  completed hourly candle: ATR and bandwidth both rising vs 6h
+  ago and exited their squeeze thresholds, candle body close
+  decisively outside the range (0.1% buffer, wick pokes never
+  count), and spot volume >= 1.5x its ~14d median (Coinbase
+  hourly proxy). Confirmed expansion kills mean-reversion
+  immediately (alt fades closed, no new fades) but momentum
+  entries wait for a shallow retest of the broken boundary
+  (within 0.5%, hourly close holding) or trend continuation
+  >=12h later -- never chase the first candle; a close back
+  inside before any retest is a failed breakout, back to
+  compression. Expansion never opens/flips against its
+  direction; re-compression (ATR ratio < 0.80, bandwidth < 20th
+  percentile) restores compression rules. In confirmed upside
+  expansion the BTC layering short never adds (hold/TP only);
+  downside expansion leaves the POI pattern gate unchanged.
+  State and the three confirmation readings are logged per run.
 - **Drawdown guard:** equity below $98,000 halves targets; below $96,000 or
   4% under the recorded peak flattens the book. The book is also
   flattened after 2027-01-02T22:30Z to lock in the window result.
