@@ -51,6 +51,21 @@ positions, built to beat cash on a downside-heavy risk-adjusted score
   below 46,100 invalidates the bounce outlook until a reclaim above
   47,500 with a fresh pattern. Reverse-long TP/BE and the ≥48,588
   cycle reset back into the layering short are unchanged.
+- **Volatility-regime filter:** markets cycle compression ->
+  expansion -> distribution -> compression. In compression (narrow
+  box, ATR flat/low, Bollinger Bandwidth squeezed) breakout systems
+  have negative expectancy: pokes outside the range get absorbed
+  and pulled back to the mean (fakeout traps). Mechanical proxy on
+  Coinbase hourly BTC: compression when ATR(14) < 0.85x its ~14d
+  median AND Bollinger Bandwidth (20,2) below the 25th percentile
+  of ~14d (calibrated 2026-12-30: ATR ratio 0.805, bandwidth 6th
+  percentile). In compression, alts never open/flip/add on momentum;
+  legacy positions keep TP/BE and trims only, and new entries are
+  range-extreme fades from flat (own 72h range top/bottom 10%,
+  floor 2.8% equity, midpoint target, hourly close outside the
+  range invalidates) or stay flat mid-range. The BTC layer/POI plan
+  is already mean-reversion and is kept as is. Expansion resumes
+  momentum unchanged; regime readings are logged every run.
 - **Drawdown guard:** equity below $98,000 halves targets; below $96,000 or
   4% under the recorded peak flattens the book. The book is also
   flattened after 2027-01-02T22:30Z to lock in the window result.

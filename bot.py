@@ -114,6 +114,33 @@ rewarded):
   still making fresh lows through the zone -> no new long layer this
   run (short TP still happens; an existing layered long is never
   trimmed). Anything else (neutral, or no candle data) -> half tier.
+- Volatility-regime filter (owner education 2026-12-30, Cryptocium
+  "Compression" playbook): markets cycle compression -> expansion ->
+  distribution -> compression. In compression (price oscillating in
+  a narrow box, ATR flat/low, Bollinger Bandwidth squeezed) order
+  flow is mean-reversion dominated and automated breakout systems
+  have NEGATIVE expectancy -- pokes above Range High / below Range
+  Low get absorbed by passive liquidity and pulled back to the
+  Mean/Equilibrium (fakeout traps). Only two execution rules: stay
+  flat, or mean-reversion (fade range extremes, target the midpoint,
+  tight invalidation just outside the range). Mechanical proxy on
+  Coinbase hourly BTC candles (venue sends no market data):
+  COMPRESSION when ATR(14) is < 0.85x its ~14d median AND Bollinger
+  Bandwidth (20,2) is below the 25th percentile of ~14d (calibrated
+  2026-12-30: ATR ratio 0.805, bandwidth 6th percentile -- squeezed).
+  In compression, alt perps (ETH/SOL/HYPE/NEAR/XRP/ZEC) may not
+  open/flip/add on a momentum cross (the fakeout trap): existing
+  positions keep TP/BE management and rebalance trims only. New alt
+  entries are fades only, from flat, at the symbol's own 72h range
+  extremes (top/bottom 10% of the range), floor size 2.8% of
+  equity, closed at the range midpoint, invalidated by a completed
+  hourly close outside the stored range. Mid-range = stay flat.
+  BTC is unchanged: layering short is already fade-high and the POI
+  reverse long is fade-low with pattern confirmation. In expansion
+  (not compression) momentum behavior resumes unchanged. Regime,
+  ATR ratio and bandwidth percentile are logged every run; if the
+  candle read fails the regime is unknown and momentum behavior is
+  kept (fail-open, logged).
 - Drawdown guard: equity below $98,000 halves all targets; below $96,000, or
   4% below the recorded peak, targets go to zero (flatten). Near the end
   of the scoring window (after 2027-01-02T22:30Z) the book is flattened to
@@ -206,6 +233,15 @@ POI2_LO = 46100.0           # lower POI bottom (461xx)
 POI2_HI = 47499.0           # lower POI top (474xx)
 POI2_RECLAIM = 47500.0      # reclaim level above the POI
 FOMC_MINUTES_TS = 1798657200  # 2026-12-30T19:00Z = Thu 02:00 WIB
+# Volatility-regime filter (owner education 2026-12-30): compression
+# = ATR(14) below 0.85x its ~14d median AND Bollinger Bandwidth
+# (20,2) below the 25th percentile of ~14d, on Coinbase hourly BTC.
+REGIME_ATR_RATIO_MAX = 0.85
+REGIME_BBW_PCT_MAX = 25.0
+FADE_RANGE_HOURS = 72       # alt fade range lookback (hourly candles)
+FADE_EXTREME = 0.10         # fade only in top/bottom 10% of range
+FADE_WEIGHT = 0.028         # fade size = floor tier, never cap
+FADE_MIN_WIDTH = 0.015      # range narrower than 1.5%: no fade
 
 
 def log(msg):
@@ -246,18 +282,27 @@ def save_state(state):
         json.dump(state, f, indent=1)
 
 
-def candle_rows(base):
+def candle_rows(base, hours=360):
     """Hourly [time, low, high, open, close, volume] rows, oldest first,
-    from Coinbase public API (the venue sends no market data)."""
+    from Coinbase public API (the venue sends no market data).
+    ~14d by default for the regime filter (Coinbase caps one request
+    at 300 candles, so fetch in chunks and dedupe by timestamp)."""
     end = int(time.time())
-    start = end - 80 * 3600  # 72h+ for the POI reversal-pattern scan
-    url = ("https://api.exchange.coinbase.com/products/%s-USD/candles"
-           "?granularity=3600&start=%d&end=%d" % (base, start, end))
-    req = urllib.request.Request(url, headers={"User-Agent": "momentum-zylvns/1.0"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        rows = json.load(r)  # newest first
-    rows.sort(key=lambda x: x[0])
-    return [[float(v) for v in x] for x in rows]
+    by_t = {}
+    remaining = hours
+    while remaining > 0:
+        chunk = min(remaining, 300)
+        start = end - chunk * 3600
+        url = ("https://api.exchange.coinbase.com/products/%s-USD/candles"
+               "?granularity=3600&start=%d&end=%d" % (base, start, end))
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "momentum-zylvns/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            for row in json.load(r):
+                by_t[row[0]] = [float(v) for v in row]
+        end = start
+        remaining -= chunk
+    return [by_t[t] for t in sorted(by_t)]
 
 
 def candles(base):
@@ -408,10 +453,133 @@ def poi_gate(rows, layer):
             "fomc_cap": time.time() < FOMC_MINUTES_TS}
 
 
-def signal(base):
+def _median(xs):
+    ys = sorted(xs)
+    n = len(ys)
+    return ys[n // 2] if n % 2 else 0.5 * (ys[n // 2 - 1] + ys[n // 2])
+
+
+def regime_decision(rows):
+    """Volatility regime from hourly OHLCV rows (oldest first).
+
+    COMPRESSION when ATR(14) < 0.85x its ~14d median AND Bollinger
+    Bandwidth (20,2) below the 25th percentile of ~14d -- price in a
+    narrow box, ATR flat/low, bandwidth squeezed. Anything else is
+    EXPANSION (momentum behavior). Completed candles only. Returns a
+    dict with label + readings; label "unknown" on short data.
+    """
+    done = [r for r in (rows or []) if r[0] + 3600 <= time.time()]
+    if len(done) < 60:
+        return {"label": "unknown", "atr_ratio": None, "bbw_pct": None}
+    trs = []
+    for i in range(1, len(done)):
+        h, l, pc = done[i][2], done[i][1], done[i - 1][4]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    atrs = [sum(trs[i - 13:i + 1]) / 14.0 for i in range(13, len(trs))]
+    closes = [r[4] for r in done]
+    bbws = []
+    for i in range(19, len(closes)):
+        w = closes[i - 19:i + 1]
+        mean = sum(w) / 20.0
+        sd = math.sqrt(sum((x - mean) ** 2 for x in w) / 20.0)
+        bbws.append(4.0 * sd / mean if mean > 0 else 0.0)
+    atr_now, bbw_now = atrs[-1], bbws[-1]
+    atr_med = _median(atrs[-336:]) or atr_now or 1.0
+    bbw_hist = bbws[-336:]
+    bbw_pct = 100.0 * sum(1 for x in bbw_hist if x <= bbw_now) \
+        / len(bbw_hist)
+    atr_ratio = atr_now / atr_med if atr_med > 0 else 1.0
+    label = "compression" if (atr_ratio < REGIME_ATR_RATIO_MAX
+                              and bbw_pct < REGIME_BBW_PCT_MAX) \
+        else "expansion"
+    return {"label": label, "atr": round(atr_now, 1),
+            "atr_median": round(atr_med, 1),
+            "atr_ratio": round(atr_ratio, 3),
+            "bbw": round(bbw_now, 4), "bbw_pct": round(bbw_pct, 1)}
+
+
+def range_stats(rows, hours=FADE_RANGE_HOURS):
+    """Own-symbol hourly range (completed candles): hi/lo/mid/width
+    and last completed close, or None on short data."""
+    done = [r for r in (rows or []) if r[0] + 3600 <= time.time()]
+    done = done[-hours:]
+    if len(done) < 24:
+        return None
+    hi = max(r[2] for r in done)
+    lo = min(r[1] for r in done)
+    if hi <= lo or lo <= 0:
+        return None
+    return {"hi": hi, "lo": lo, "mid": 0.5 * (hi + lo),
+            "width": hi / lo - 1.0, "last_close": done[-1][4]}
+
+
+def compression_target(price, held_notional, momentum_target, fade,
+                       stats, equity, scale):
+    """Pure alt target in COMPRESSION. Returns (target, new_fade,
+    label). No momentum opens/flips/adds (fakeout trap): legacy
+    positions hold or trim toward a same-side smaller momentum
+    target; new entries are range-extreme fades from flat at floor
+    size, closed at the midpoint, invalidated by a completed hourly
+    close outside the stored range."""
+    fade = dict(fade or {})
+    if fade and held_notional == 0:
+        return 0.0, None, "compression: fade closed, stay flat"
+    if fade and (held_notional > 0) != (fade.get("side", 0) > 0):
+        fade = {}  # stale fade state; position is a legacy holding
+    if fade:
+        side = fade["side"]
+        last_close = (stats or {}).get("last_close", price)
+        if (side < 0 and last_close > fade["hi"]) or \
+                (side > 0 and last_close < fade["lo"]):
+            return 0.0, None, \
+                "compression fade invalidated: 1H close outside range"
+        if (side < 0 and price <= fade["mid"]) or \
+                (side > 0 and price >= fade["mid"]):
+            return 0.0, None, "compression fade target: midpoint reached"
+        return held_notional, fade, "compression fade hold (TP/BE only)"
+    if held_notional != 0:
+        if momentum_target != 0 and \
+                (momentum_target > 0) == (held_notional > 0) and \
+                abs(momentum_target) < abs(held_notional):
+            return momentum_target, None, \
+                "compression: trim toward target, no flip/add"
+        return held_notional, None, \
+            "compression: hold legacy, momentum flip/add blocked"
+    if not stats or stats["width"] < FADE_MIN_WIDTH:
+        return 0.0, None, "compression: stay flat (range too narrow)"
+    pos = (price - stats["lo"]) / (stats["hi"] - stats["lo"])
+    if pos >= 1.0 - FADE_EXTREME:
+        fade = {"side": -1, "hi": stats["hi"], "lo": stats["lo"],
+                "mid": stats["mid"]}
+        return -equity * FADE_WEIGHT * scale, fade, \
+            "compression fade SHORT range high (pos %.2f)" % pos
+    if pos <= FADE_EXTREME:
+        fade = {"side": 1, "hi": stats["hi"], "lo": stats["lo"],
+                "mid": stats["mid"]}
+        return equity * FADE_WEIGHT * scale, fade, \
+            "compression fade LONG range low (pos %.2f)" % pos
+    return 0.0, None, "compression: stay flat mid-range (pos %.2f)" % pos
+
+
+def alt_target(regime_label, price, held_notional, momentum_target,
+               fade, stats, equity, scale):
+    """Alt target by regime: compression filters momentum through
+    compression_target; expansion/unknown keep momentum unchanged."""
+    if regime_label == "compression" and scale > 0:
+        return compression_target(price, held_notional,
+                                  momentum_target, fade, stats,
+                                  equity, scale)
+    if held_notional == 0 or (fade and (held_notional > 0)
+                              != (fade.get("side", 0) > 0)):
+        fade = None
+    return momentum_target, fade, None
+
+
+def signal(base, rows=None):
     """Return (price, momentum, hourly_vol) or None."""
     try:
-        closes = candles(base)
+        closes = [x[4] for x in rows] if rows is not None \
+            else candles(base)
     except Exception as exc:
         log("quote fail %s %s" % (base, exc))
         return None
@@ -805,7 +973,20 @@ def main():
 
     # BTC signal up front: the POI overlay governs BTC in/below its zone.
     signals = {}
-    btc_sig = signal("BTC")
+    rows_by_base = {}
+    regime = {"label": "unknown", "atr_ratio": None, "bbw_pct": None}
+    try:
+        rows_by_base["BTC"] = candle_rows("BTC")
+        regime = regime_decision(rows_by_base["BTC"])
+    except Exception as exc:
+        log("regime read fail %s (fail-open: momentum kept)" % exc)
+    log("regime %s atr_ratio %s bbw_pct %s atr %s atr_median %s bbw %s"
+        % (regime["label"], regime.get("atr_ratio"),
+           regime.get("bbw_pct"), regime.get("atr"),
+           regime.get("atr_median"), regime.get("bbw")))
+    state["regime"] = regime
+    fade_all = state.setdefault("fade", {})
+    btc_sig = signal("BTC", rows_by_base.get("BTC"))
     if btc_sig is not None:
         signals["BTC"] = btc_sig
     # Layering-short plan governs BTC sizing; generic TP/BE still runs
@@ -854,18 +1035,40 @@ def main():
     for base, (symbol, increment, min_qty) in UNIVERSE.items():
         if symbol in pm_acted:
             continue  # never re-add in the same run as a TP/BE close
-        sig = signals.get(base) or signal(base)
+        if base not in rows_by_base:
+            try:
+                rows_by_base[base] = candle_rows(base)
+            except Exception as exc:
+                log("candle fail %s %s" % (base, exc))
+                rows_by_base[base] = None
+        sig = signals.get(base) or signal(base, rows_by_base.get(base))
         if sig is None:
             continue
         price, mom, vol = sig
         target_notional = equity * target_weight(mom, vol) * scale
+        regime_label = None
+        if base != "BTC":
+            # Compression filter: no momentum flip/add on alts; fade
+            # extremes or stay flat. BTC overlay is already
+            # mean-reversion (fade-high layer / fade-low POI).
+            target_notional, new_fade, regime_label = alt_target(
+                regime["label"], price,
+                held.get(symbol, 0.0) * price, target_notional,
+                fade_all.get(symbol),
+                range_stats(rows_by_base.get(base)), equity, scale)
+            if new_fade:
+                fade_all[symbol] = new_fade
+            else:
+                fade_all.pop(symbol, None)
+            if regime_label:
+                log("%s %s" % (base, regime_label))
         poi_label = None
         poi_governs = False
         if base == "BTC":
             flow, flow_detail = "unknown", {}
             gate = {}
             try:
-                rows = candle_rows("BTC")
+                rows = rows_by_base.get("BTC") or candle_rows("BTC")
                 flow, flow_detail = flow_signature(rows)
                 gate = poi_gate(rows, state.get("btc_layer"))
             except Exception as exc:
@@ -893,7 +1096,8 @@ def main():
         current_notional = current_qty * price
         pm = pm_all.get(symbol) or {}
         zone_ok = in_zone(price, pm.get("zone_price")) and \
-            pm.get("zone_side", 0) * mom > 0
+            pm.get("zone_side", 0) * mom > 0 and \
+            not (base != "BTC" and regime["label"] == "compression")
         if pm.get("be_armed") and current_qty != 0 and not zone_ok \
                 and not (poi_governs and (poi_label or "").startswith("layer")):
             # BE-armed: rebalance may reduce/flip, never top up.
@@ -922,7 +1126,8 @@ def main():
                 continue
         send(symbol, side, qty_str,
              poi_label if poi_governs else
-             ("zone re-entry" if zone_ok else "rebalance"))
+             (regime_label or
+              ("zone re-entry" if zone_ok else "rebalance")))
 
     acct2 = api("GET", "/v1/account")
     held2, _ = positions_by_symbol()
